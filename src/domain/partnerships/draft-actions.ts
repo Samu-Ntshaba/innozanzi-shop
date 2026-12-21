@@ -71,6 +71,11 @@ export async function savePartnershipDraftSecure(_previous: PartnershipFormState
       if (payload.registeredBusinessName && payload.registrationNumber) {
         await tx.companyProfile.upsert({ where: { customerProfileId: profile.id }, update: { companyName: payload.registeredBusinessName, registrationNo: payload.registrationNumber, vatNumber: payload.vatNumber }, create: { customerProfileId: profile.id, companyName: payload.registeredBusinessName, registrationNo: payload.registrationNumber, vatNumber: payload.vatNumber } });
       }
+      if (!editable) {
+        // Closed applications (rejected, withdrawn, expired, approved) must not
+        // keep the one-active-application key, or the applicant can never re-apply.
+        await tx.partnershipApplication.updateMany({ where: { userId: ctx.user.id, activeKey: ctx.user.id, status: { notIn: [...ACTIVE_APPLICATION_STATUSES] } }, data: { activeKey: null } });
+      }
       const saved = editable
         ? await tx.partnershipApplication.update({ where: { id: editable.id }, data: payload })
         : await tx.partnershipApplication.create({ data: { applicationNumber: applicationNumber(), activeKey: ctx.user.id, userId: ctx.user.id, status: "DRAFT", ...payload } });

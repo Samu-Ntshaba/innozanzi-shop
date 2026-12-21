@@ -4,6 +4,7 @@ import { calculatePartnerCommission } from "@/domain/partner-sales/commission";
 import {
   contributionAtPrice,
   protectedPrice,
+  roundRetailPrice,
 } from "@/domain/commerce/engine";
 import {
   DEFAULT_COMMERCE,
@@ -46,6 +47,8 @@ export type PartnerPricingInput = {
 export type PartnerPricingLine = PartnerPricingItem & {
   approvedGrossUnit: Decimal;
   protectedGrossUnit: Decimal;
+  /** Lowest unit price that still protects Innozanzi's floor contribution after the partner margin. */
+  partnerFloorGrossUnit: Decimal;
   netUnit: Decimal;
   vatUnit: Decimal;
   lineTotal: Decimal;
@@ -68,6 +71,8 @@ export type PartnerPricingResult = {
   discountTotal: Decimal;
   grandTotal: Decimal;
   netSale: Decimal;
+  /** Net merchandise value after discount, excluding delivery: the base the partner margin is earned on. */
+  commissionBasis: Decimal;
   fees: Decimal;
   reserve: Decimal;
   landed: Decimal;
@@ -110,6 +115,45 @@ function decimalJson(value: Decimal) {
 }
 
 /**
+ * Smallest unit price (to the cent, then the configured retail rounding) at
+ * which Innozanzi still earns its protected floor contribution after paying a
+ * percentage partner margin on the net unit price. With no percentage margin
+ * this is simply the protected floor.
+ */
+export function partnerSafeGrossUnit(
+  cost: Decimal,
+  floorGross: Decimal,
+  commissionRate: Decimal,
+  vatRate: Decimal,
+  settings: CommerceSettings,
+  gateway: PartnerPricingGateway,
+) {
+  if (commissionRate.lte(0)) return floorGross;
+  if (commissionRate.gte(1)) throw new PartnerPricingError("Percentage commission must be below 100%.");
+  const target = new Decimal(contributionAtPrice(cost, floorGross, settings, gateway).contribution);
+  const retained = (gross: Decimal) =>
+    new Decimal(contributionAtPrice(cost, gross, settings, gateway).contribution).minus(
+      gross.div(vatRate.plus(1)).mul(commissionRate),
+    );
+  let low = floorGross;
+  let high = floorGross.div(new Decimal(1).minus(commissionRate)).mul("1.25").toDecimalPlaces(2, Decimal.ROUND_CEIL);
+  for (let attempt = 0; retained(high).lt(target); attempt += 1) {
+    if (attempt > 20) throw new PartnerPricingError("Fees, costs and commission leave no viable partner price.");
+    high = high.mul(2);
+  }
+  // Binary search on whole cents.
+  let lowCents = low.mul(100).floor();
+  let highCents = high.mul(100).ceil();
+  while (highCents.minus(lowCents).gt(1)) {
+    const middle = lowCents.plus(highCents).div(2).floor();
+    if (retained(middle.div(100)).gte(target)) highCents = middle;
+    else lowCents = middle;
+  }
+  low = highCents.div(100);
+  return Decimal.max(floorGross, roundRetailPrice(low, settings.rounding));
+}
+
+/**
  * Calculates the complete internal quote preview. Values returned here are
  * Admin-only; callers rendering client material must use clientPricingSnapshot.
  */
@@ -126,6 +170,13 @@ export function calculatePartnerPricing(input: PartnerPricingInput): PartnerPric
   const vatRate = settings.vatRegistered ? new Decimal(settings.vatPercent).div(100) : new Decimal(0);
   const lines: PartnerPricingLine[] = [];
 
+  // Resolve the commission terms first: the suggested client price must leave
+  // room for the partner margin without eroding Innozanzi's protected floor.
+  const method = input.commissionMethod ?? input.defaultCommissionMethod ?? "PERCENTAGE";
+  const value = money(input.commissionValue ?? input.defaultCommissionValue ?? 0, "Commission value");
+  if (method === "PERCENTAGE" && value.gt(100)) throw new PartnerPricingError("Percentage commission cannot exceed 100%.");
+  const commissionRate = method === "PERCENTAGE" ? value.div(100) : new Decimal(0);
+
   for (const item of input.items) {
     if (item.sourceType) assertPartnerCatalogueSourceSupported(item.sourceType);
     if (!Number.isInteger(item.quantity) || item.quantity <= 0) {
@@ -134,23 +185,26 @@ export function calculatePartnerPricing(input: PartnerPricingInput): PartnerPric
     if (!Number.isFinite(item.available) || item.available < item.quantity) {
       throw new PartnerPricingError(`${item.title} is no longer sufficiently available.`);
     }
-    if (item.availabilityFingerprint && item.currentAvailabilityFingerprint && item.availabilityFingerprint !== item.currentAvailabilityFingerprint) {
-      throw new PartnerPricingError(`${item.title} cost or stock changed; refresh the quote before approval.`);
-    }
     const cost = positiveMoney(item.cost, `${item.title} cost`);
     const floor = protectedPrice(cost, settings, gateway === "EFT" ? "PAYFAST" : gateway);
+    const partnerFloor = partnerSafeGrossUnit(cost, floor.gross, commissionRate, vatRate, settings, gateway);
     const requested = input.approvedUnitPrices?.[item.id];
-    const approvedGrossUnit = requested === undefined ? floor.gross : positiveMoney(requested, `${item.title} price`);
+    const approvedGrossUnit = requested === undefined ? partnerFloor : positiveMoney(requested, `${item.title} price`);
     if (approvedGrossUnit.lt(floor.gross)) {
-      throw new PartnerPricingError(`${item.title} price cannot be below the protected floor.`);
+      throw new PartnerPricingError(`${item.title} price cannot be below the protected floor of R ${floor.gross.toFixed(2)}.`);
     }
     const contribution = contributionAtPrice(cost, approvedGrossUnit, settings, gateway);
     const netUnit = approvedGrossUnit.div(vatRate.plus(1)).toDecimalPlaces(2);
     const vatUnit = approvedGrossUnit.minus(netUnit).toDecimalPlaces(2);
     lines.push({
       ...item,
+      // Pricing always uses live cost and stock, so the approved version is
+      // anchored to the evidence observed now. Payment later re-verifies
+      // against this approval-time fingerprint, not the catalogue assignment's.
+      availabilityFingerprint: item.currentAvailabilityFingerprint ?? item.availabilityFingerprint ?? null,
       approvedGrossUnit,
       protectedGrossUnit: floor.gross,
+      partnerFloorGrossUnit: partnerFloor,
       netUnit,
       vatUnit,
       lineTotal: approvedGrossUnit.mul(item.quantity).toDecimalPlaces(2),
@@ -168,11 +222,10 @@ export function calculatePartnerPricing(input: PartnerPricingInput): PartnerPric
   const netDiscount = discountTotal.div(vatRate.plus(1)).toDecimalPlaces(2);
   const netSale = subtotal.plus(netDelivery).minus(netDiscount).toDecimalPlaces(2);
   if (netSale.lte(0)) throw new PartnerPricingError("Quotation net sale must be positive.");
+  const commissionBasis = Decimal.max(0, subtotal.minus(netDiscount)).toDecimalPlaces(2);
   const grandTotal = lines.reduce((sum, line) => sum.plus(line.lineTotal), new Decimal(0)).plus(deliveryTotal).minus(discountTotal).toDecimalPlaces(2);
   if (grandTotal.lte(0)) throw new PartnerPricingError("Quotation total must be positive.");
 
-  const method = input.commissionMethod ?? input.defaultCommissionMethod ?? "PERCENTAGE";
-  const value = money(input.commissionValue ?? input.defaultCommissionValue ?? 0, "Commission value");
   const defaultMethod = input.defaultCommissionMethod ?? method;
   const defaultValue = money(input.defaultCommissionValue ?? value, "Default commission value");
   const override = method !== defaultMethod || !value.eq(defaultValue);
@@ -180,11 +233,18 @@ export function calculatePartnerPricing(input: PartnerPricingInput): PartnerPric
   if (override && (!reason || reason.length < 5)) {
     throw new PartnerPricingError("A commission override requires an audit reason.");
   }
-  const commissionAmount = calculatePartnerCommission({ method, value, netSale });
+  let commissionAmount: Decimal;
+  try {
+    commissionAmount = calculatePartnerCommission({ method, value, netSale: commissionBasis });
+  } catch (error) {
+    throw new PartnerPricingError(error instanceof Error ? error.message : "The commission could not be calculated.");
+  }
   const contribution = lines.reduce((sum, line) => sum.plus(line.contribution.mul(line.quantity)), new Decimal(0)).plus(netDelivery).minus(netDiscount).toDecimalPlaces(2);
   const expectedContribution = contribution.minus(commissionAmount).toDecimalPlaces(2);
   if (expectedContribution.isNegative()) {
-    throw new PartnerPricingError("Expected Innozanzi contribution cannot be negative after commission.");
+    throw new PartnerPricingError(
+      `Expected Innozanzi contribution cannot be negative after commission: the partner margin of R ${commissionAmount.toFixed(2)} exceeds the R ${contribution.toFixed(2)} contribution at these prices. Raise the client price or lower the commission.`,
+    );
   }
 
   return {
@@ -199,6 +259,7 @@ export function calculatePartnerPricing(input: PartnerPricingInput): PartnerPric
     discountTotal,
     grandTotal,
     netSale,
+    commissionBasis,
     fees: lines.reduce((sum, line) => sum.plus(line.fees.mul(line.quantity)), new Decimal(0)),
     reserve: lines.reduce((sum, line) => sum.plus(line.reserve.mul(line.quantity)), new Decimal(0)),
     landed: lines.reduce((sum, line) => sum.plus(line.landed.mul(line.quantity)), new Decimal(0)),
@@ -228,6 +289,7 @@ export function internalPricingSnapshot(result: PartnerPricingResult) {
       availabilityFingerprint: item.availabilityFingerprint ?? null,
       approvedGrossUnit: decimalJson(item.approvedGrossUnit),
       protectedGrossUnit: decimalJson(item.protectedGrossUnit),
+      partnerFloorGrossUnit: decimalJson(item.partnerFloorGrossUnit),
       netUnit: decimalJson(item.netUnit),
       vatUnit: decimalJson(item.vatUnit),
       lineTotal: decimalJson(item.lineTotal),
@@ -244,6 +306,7 @@ export function internalPricingSnapshot(result: PartnerPricingResult) {
       discountTotal: decimalJson(result.discountTotal),
       grandTotal: decimalJson(result.grandTotal),
       netSale: decimalJson(result.netSale),
+      commissionBasis: decimalJson(result.commissionBasis),
       fees: decimalJson(result.fees),
       reserve: decimalJson(result.reserve),
       landed: decimalJson(result.landed),

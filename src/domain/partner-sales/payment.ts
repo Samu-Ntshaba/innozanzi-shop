@@ -119,6 +119,15 @@ function decimalValue(value: unknown, fallback: Decimal.Value): Decimal.Value {
   return typeof value === "string" || typeof value === "number" || typeof value === "bigint" ? value : fallback;
 }
 
+function sameCost(approved: Decimal.Value | null, live: Decimal.Value) {
+  if (approved === null || approved === undefined) return false;
+  try {
+    return new Decimal(String(approved)).toDecimalPlaces(4).equals(new Decimal(String(live)).toDecimalPlaces(4));
+  } catch {
+    return false;
+  }
+}
+
 function expectedFingerprint(item: QuoteItem) {
   const snapshot = record(item.sourceSnapshot);
   const fingerprint = snapshot.availabilityFingerprint;
@@ -296,7 +305,11 @@ async function validateAcceptedVersion(db: PartnerPaymentDb, acceptedVersionId: 
   for (const item of row.quotation.items) {
     const live = await currentAvailability(db, item, now);
     const expected = expectedFingerprint(item);
-    if (expected && expected !== live.fingerprint) {
+    // currentAvailability has already proven the quoted quantity is still
+    // available. A different fingerprint therefore only blocks payment when
+    // the economics moved: an unchanged cost with ordinary stock movement
+    // (another customer buying a unit) must not void a valid quotation.
+    if (expected && expected !== live.fingerprint && !sameCost(item.costPrice, live.cost)) {
       throw new PartnerQuotePaymentError(`${item.productName} cost or stock changed; request repricing.`, "REPRICE_REQUIRED");
     }
   }

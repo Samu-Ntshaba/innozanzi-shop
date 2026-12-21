@@ -500,17 +500,29 @@ describe("partner catalogue assignment service", () => {
         inventory: [{ id: "inventory-1", onHand: 2, reserved: 1 }],
       },
     ],
-  ])("omits an assignment when current %s no longer matches approval", async (_change, changedProduct) => {
+  ])("keeps an assignment listed when its %s moves but it is still sellable", async (_change, changedProduct) => {
+    // Live cost and stock are re-verified at quotation and payment; ordinary
+    // movement must not silently empty the partner's storefront.
     const assignment = await assignCatalogueItem(assignInput(), actor, NOW);
     activeProfile.catalogueAssignments = [assignment];
     mocks.productFindUnique.mockResolvedValue(changedProduct);
 
     const catalogue = await partnerCatalogue("acme-business", NOW);
 
+    expect(catalogue?.items).toHaveLength(1);
+  });
+
+  it("omits an assignment once the product is no longer in stock", async () => {
+    const assignment = await assignCatalogueItem(assignInput(), actor, NOW);
+    activeProfile.catalogueAssignments = [assignment];
+    mocks.productFindUnique.mockResolvedValue({ ...product, inventory: [{ id: "inventory-1", onHand: 0, reserved: 0 }], stockStatus: "OUT_OF_STOCK" });
+
+    const catalogue = await partnerCatalogue("acme-business", NOW);
+
     expect(catalogue?.items).toEqual([]);
   });
 
-  it("omits a variant product when a currently sellable variant cost changes", async () => {
+  it("keeps a variant product listed when a sellable variant cost changes", async () => {
     const productWithVariant = {
       ...product,
       variants: [
@@ -537,10 +549,10 @@ describe("partner catalogue assignment service", () => {
 
     const catalogue = await partnerCatalogue("acme-business", NOW);
 
-    expect(catalogue?.items).toEqual([]);
+    expect(catalogue?.items).toHaveLength(1);
   });
 
-  it("invalidates a supplier assignment when its promotion window changes", async () => {
+  it("keeps a supplier assignment listed when its promotion window changes", async () => {
     const assignment = await assignCatalogueItem(
       supplierAssignInput(),
       actor,
@@ -554,7 +566,7 @@ describe("partner catalogue assignment service", () => {
 
     const catalogue = await partnerCatalogue("acme-business", NOW);
 
-    expect(catalogue?.items).toEqual([]);
+    expect(catalogue?.items).toHaveLength(1);
   });
 
   it("rejects combo assignment before component pricing is consulted", async () => {
@@ -917,11 +929,22 @@ describe("public partner catalogue", () => {
   });
 
   it("renders co-branding, merchant disclosure and quotation actions without sensitive fields", async () => {
-    const html = renderToStaticMarkup(
-      await PublicPartnerCataloguePage({
-        params: Promise.resolve({ partnerSlug: "acme-business" }),
-      }),
-    );
+    // The page resolves visibility against the real clock; pin it to the fixture date.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(NOW);
+    let html: string;
+    try {
+      html = renderToStaticMarkup(
+        await PublicPartnerCataloguePage({
+          params: Promise.resolve({ partnerSlug: "acme-business" }),
+        }),
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(html).toContain('action="/api/partner-sales/enquiries"');
+    expect(html).toContain('name="qty-');
+    expect(html).not.toContain("?subject=Quotation");
 
     expect(html).toContain("Acme Business");
     expect(html).toContain("Team-ready notebook");

@@ -12,6 +12,7 @@ import {
 import { requirePermission } from "@/domain/auth/session";
 import { PARTNER_THEME_PRESETS } from "@/domain/partner-sales/profile-service";
 import { partnerSalesSettings } from "@/domain/partner-sales/settings";
+import { partnerTierForPartnership } from "@/domain/partner-sales/tier-service";
 import { prisma } from "@/lib/prisma";
 import { createSupabaseAdmin } from "@/lib/supabase";
 
@@ -71,6 +72,8 @@ export default async function PartnerSalesChannelPage({
     },
   });
   if (!partnership) notFound();
+  // Tier guidance is advisory; never let reporting data block profile management.
+  const tier = await partnerTierForPartnership(partnership.id).catch(() => null);
 
   const profile = partnership.salesProfile;
   const now = new Date();
@@ -306,6 +309,10 @@ export default async function PartnerSalesChannelPage({
                   step="0.01"
                   type="number"
                 />
+                {tier ? <span className="mt-1 block text-xs font-normal text-slate-500">
+                  {tier.tier.label} ({tier.basis === "PERFORMANCE" ? "earned from paid sales" : tier.basis === "DECLARED" ? "from declared volume" : "entry tier"}):
+                  percentage quotes default to at least {tier.tier.commissionPercent}%. A higher negotiated rate here is kept.
+                </span> : null}
               </label>
               <label className="flex items-center gap-3 border border-slate-300 p-3 text-sm font-semibold sm:col-span-2">
                 <input

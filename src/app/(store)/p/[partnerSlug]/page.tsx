@@ -1,8 +1,8 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { ArrowRight, BadgeCheck, Mail, Phone, ShieldCheck } from "lucide-react";
+import { PartnerEnquiryForm } from "@/components/store/partner-enquiry-form";
 import { partnerCatalogue } from "@/domain/partner-sales/catalogue";
-import { supportEmail } from "@/lib/support";
 
 export const dynamic = "force-dynamic";
 
@@ -29,24 +29,20 @@ const themeStyles = {
   },
 } as const;
 
-function quotationHref(
-  email: string | null,
-  partnerName: string,
-  itemTitle?: string,
-) {
-  const recipient = email ?? supportEmail;
-  const subject = itemTitle
-    ? `Quotation request: ${itemTitle} via ${partnerName}`
-    : `Quotation request via ${partnerName}`;
-  return `mailto:${recipient}?subject=${encodeURIComponent(subject)}`;
+/** Anchor to the on-page quotation request, optionally preselecting an item. */
+function quotationHref(itemId?: string) {
+  return itemId ? `?item=${encodeURIComponent(itemId)}#request-quotation` : "#request-quotation";
 }
 
 export default async function PublicPartnerCataloguePage({
   params,
+  searchParams,
 }: {
   params: Promise<{ partnerSlug: string }>;
+  searchParams?: Promise<{ item?: string; submitted?: string; status?: string; message?: string }>;
 }) {
   const { partnerSlug } = await params;
+  const query = (await searchParams) ?? {};
   const catalogue = await partnerCatalogue(partnerSlug, new Date());
   if (!catalogue) notFound();
 
@@ -105,7 +101,7 @@ export default async function PublicPartnerCataloguePage({
               </div>
               <a
                 className={`mt-5 inline-flex min-h-11 w-full items-center justify-center gap-2 rounded-xl px-5 text-sm font-black transition ${theme.accent}`}
-                href={quotationHref(profile.contactEmail, profile.displayName)}
+                href={quotationHref()}
               >
                 Request quotation <ArrowRight className="size-4" />
               </a>
@@ -170,11 +166,7 @@ export default async function PublicPartnerCataloguePage({
                   )}
                   <a
                     className="mt-5 inline-flex min-h-11 items-center justify-center gap-2 rounded-xl bg-sky-700 px-5 text-sm font-black text-white transition hover:bg-sky-800"
-                    href={quotationHref(
-                      profile.contactEmail,
-                      profile.displayName,
-                      item.title,
-                    )}
+                    href={quotationHref(item.assignmentId)}
                   >
                     Request quotation <ArrowRight className="size-4" />
                   </a>
@@ -192,21 +184,16 @@ export default async function PublicPartnerCataloguePage({
         )}
       </section>
 
-      <section id="request-quotation" className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
-        <div className="rounded-2xl border border-sky-200 bg-sky-50 p-6 sm:flex sm:items-center sm:justify-between sm:gap-8 sm:p-8">
-          <div>
-            <h2 className="text-2xl font-black text-slate-950">Need a tailored solution?</h2>
-            <p className="mt-2 max-w-3xl text-sm leading-6 text-slate-700">
-              Tell {profile.displayName} what your business needs. The team will coordinate a current, approved quotation with Innozanzi.
-            </p>
-          </div>
-          <a
-            className="mt-5 inline-flex min-h-12 shrink-0 items-center justify-center gap-2 rounded-xl bg-sky-700 px-6 text-sm font-black text-white hover:bg-sky-800 sm:mt-0"
-            href={quotationHref(profile.contactEmail, profile.displayName)}
-          >
-            Request quotation <ArrowRight className="size-4" />
-          </a>
-        </div>
+      <section id="request-quotation" className="mx-auto max-w-7xl scroll-mt-28 px-4 sm:px-6 lg:px-8">
+        <PartnerEnquiryForm
+          items={items.map((item) => ({ id: item.assignmentId, title: item.title }))}
+          message={query.message}
+          partnerName={profile.displayName}
+          partnerSlug={profile.publicSlug}
+          preselectedItemId={query.item}
+          status={query.status}
+          submitted={query.submitted === "1"}
+        />
       </section>
 
       <section className="mx-auto max-w-7xl px-4 pt-8 sm:px-6 lg:px-8">

@@ -18,6 +18,8 @@ import {
 import { stagePartnerSalesEvent } from "./communications";
 import { localProductAvailability, partnerAvailabilityFingerprint, supplierPromotionEvidence } from "./availability";
 import { assertPartnerCatalogueSourceSupported } from "./catalogue-policy";
+import { partnerTierForPartnership } from "./tier-service";
+import { effectiveDefaultCommission } from "./tiers";
 
 export { PartnerPricingError } from "./pricing";
 
@@ -191,6 +193,19 @@ async function lockCase(db: unknown, caseId: string) {
   }
 }
 
+/**
+ * The partner's earned tier raises a percentage default margin automatically.
+ * Tier evaluation is advisory: if it cannot be computed the negotiated profile
+ * default still applies, so pricing is never blocked by reporting data.
+ */
+async function partnerTierOrNull(partnershipId: string, now: Date) {
+  try {
+    return (await partnerTierForPartnership(partnershipId, prisma, now)).tier;
+  } catch {
+    return null;
+  }
+}
+
 async function pricingInputForCase(db: PartnerCaseDatabase, quoteCase: QuoteCaseRecord, overrides: Partial<Omit<ApprovePartnerQuotationInput, "caseId">> = {}, now = new Date()): Promise<PartnerPricingInput> {
   if (!quoteCase.quotationRequest?.items?.length) throw new PartnerPricingError("The partner quote case has no requested items.");
   const sourceItems: PartnerPricingItem[] = [];
@@ -214,14 +229,18 @@ async function pricingInputForCase(db: PartnerCaseDatabase, quoteCase: QuoteCase
     ? Object.fromEntries(overrides.items.map((item) => [item.id, item.unitPrice]))
     : undefined;
   const settings = await getCommerceSettings();
+  const commissionDefault = effectiveDefaultCommission(
+    { method: quoteCase.profile.defaultCommissionMethod, value: String(quoteCase.profile.defaultCommissionValue ?? 0) },
+    await partnerTierOrNull(quoteCase.partnershipId, now),
+  );
   return {
     items: sourceItems,
     settings,
     gateway: overrides.gateway ?? "PAYFAST",
     deliveryTotal: overrides.deliveryTotal ?? 0,
     discountTotal: overrides.discountTotal ?? 0,
-    defaultCommissionMethod: quoteCase.profile.defaultCommissionMethod,
-    defaultCommissionValue: String(quoteCase.profile.defaultCommissionValue),
+    defaultCommissionMethod: commissionDefault.method,
+    defaultCommissionValue: commissionDefault.value.toString(),
     commissionMethod: overrides.commissionMethod,
     commissionValue: overrides.commissionValue,
     commissionOverrideReason: overrides.commissionOverrideReason,
@@ -345,7 +364,7 @@ export async function approvePartnerQuotation(rawInput: unknown, actor: PartnerP
               quotationId,
               quotationVersionId: quotationVersion.id,
               method: pricing.commissionMethod,
-              approvedBasis: pricing.netSale,
+              approvedBasis: pricing.commissionBasis,
               approvedValue: pricing.commissionValue,
               quotedAmount: pricing.commissionAmount,
               currentAmount: pricing.commissionAmount,
@@ -365,7 +384,7 @@ export async function approvePartnerQuotation(rawInput: unknown, actor: PartnerP
             quotationId,
             quotationVersionId: quotationVersion.id,
             method: pricing.commissionMethod,
-            approvedBasis: pricing.netSale,
+            approvedBasis: pricing.commissionBasis,
             approvedValue: pricing.commissionValue,
             quotedAmount: pricing.commissionAmount,
             currentAmount: pricing.commissionAmount,
