@@ -509,7 +509,9 @@ export async function assignCatalogueItem(
         status: "ACTIVE" as const,
         visibleFrom: data.visibleFrom ?? null,
         visibleUntil: data.visibleUntil ?? null,
-        presentationTitle: data.presentationTitle ?? null,
+        // Default to the product's own name so showcases, enquiries and quotes
+        // never fall back to an anonymous "Catalogue item" label.
+        presentationTitle: data.presentationTitle ?? source.title?.slice(0, 180) ?? null,
         presentationCopy: data.presentationCopy ?? null,
         mediaSnapshot: source.media,
         sourceSnapshot,
@@ -716,12 +718,12 @@ export async function partnerCatalogue(
       assignment.sourceId,
       now,
     );
-    if (
-      !source ||
-      source.fingerprint !== assignment.availabilityFingerprint
-    ) {
-      continue;
-    }
+    // resolveSource returns null when the source is withdrawn, unpublished,
+    // out of stock or has no current cost. Ordinary stock or cost movement
+    // since assignment must not silently empty the partner's storefront:
+    // live cost and stock are re-verified when Innozanzi prices the quote and
+    // again before payment.
+    if (!source) continue;
     items.push({
       assignmentId: assignment.id,
       title: assignment.presentationTitle ?? source.title,

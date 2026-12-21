@@ -70,12 +70,8 @@ export type PartnerShowcaseActor = {
 
 export type CreateShowcaseInput = z.input<typeof showcaseInputSchema>;
 
-export class PartnerEnquiryError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "PartnerEnquiryError";
-  }
-}
+import { PartnerEnquiryError } from "./partner-enquiry-error";
+export { PartnerEnquiryError };
 
 export { PartnerEnquiryError as PartnerShowcaseError };
 
@@ -83,6 +79,31 @@ function assertActorOwnsPartnership(actor: PartnerShowcaseActor, partnershipId: 
   if (actor.partnershipId && actor.partnershipId !== partnershipId) {
     throw new PartnerEnquiryError("This showcase belongs to another partnership.");
   }
+}
+
+type TitleLookupDatabase = {
+  product: { findMany(args: { where: { id: { in: string[] } }; select: { id: true; name: true } }): Promise<Array<{ id: string; name: string }>> };
+  supplierCatalogueProduct: { findMany(args: { where: { id: { in: string[] } }; select: { id: true; name: true } }): Promise<Array<{ id: string; name: string }>> };
+};
+
+/** Real product names for legacy assignments created without a presentation title. */
+async function catalogueSourceTitles(db: unknown, assignments: Array<{ sourceType: string; sourceId: string }>) {
+  const titles = new Map<string, string>();
+  const lookup = db as Partial<TitleLookupDatabase>;
+  const productIds = assignments.filter((item) => item.sourceType === "PRODUCT").map((item) => item.sourceId);
+  const supplierIds = assignments.filter((item) => item.sourceType === "SUPPLIER_CATALOGUE_PRODUCT").map((item) => item.sourceId);
+  try {
+    const [products, supplierProducts] = await Promise.all([
+      productIds.length && lookup.product ? lookup.product.findMany({ where: { id: { in: productIds } }, select: { id: true, name: true } }) : [],
+      supplierIds.length && lookup.supplierCatalogueProduct
+        ? lookup.supplierCatalogueProduct.findMany({ where: { id: { in: supplierIds } }, select: { id: true, name: true } })
+        : [],
+    ]);
+    for (const row of [...products, ...supplierProducts]) titles.set(row.id, row.name.slice(0, 180));
+  } catch {
+    // Titles are presentational; a lookup failure falls back to a neutral label.
+  }
+  return titles;
 }
 
 function tokenMatches(storedHash: string | null, plainToken: string | undefined) {
@@ -209,6 +230,7 @@ export async function createShowcase(
     }
     for (const assignment of assignments) assertPartnerCatalogueSourceSupported(assignment.sourceType);
 
+    const sourceTitles = await catalogueSourceTitles(tx, assignments.filter((assignment) => !assignment.presentationTitle));
     const token = input.visibility === "CLIENT_SPECIFIC" ? createPublicToken() : undefined;
     const publicId = `showcase-${randomUUID().replaceAll("-", "").slice(0, 24)}`;
     const created = await tx.partnerShowcase.create({
@@ -232,7 +254,7 @@ export async function createShowcase(
         sortOrder: index,
         sourceType: assignment.sourceType,
         sourceId: assignment.sourceId,
-        titleSnapshot: assignment.presentationTitle ?? `Catalogue item ${index + 1}`,
+        titleSnapshot: assignment.presentationTitle ?? sourceTitles.get(assignment.sourceId) ?? `Catalogue item ${index + 1}`,
         mediaSnapshot: assignment.mediaSnapshot ?? undefined,
         presentationCopySnapshot: assignment.presentationCopy ?? null,
         availabilityFingerprint: assignment.availabilityFingerprint,
@@ -313,4 +335,64 @@ export async function resolveShowcase(
 
 export async function resolveShowcaseRecord(publicId: string, accessToken?: string, now = new Date()) {
   return loadShowcase(publicId, accessToken, now);
+}
+
+/**
+ * Enquiry source for a partner's public catalogue page (`/p/{slug}`). It
+ * exposes the same item shape as a showcase so one enquiry workflow handles
+ * both, and only ever includes active, visible, supported assignments of an
+ * active, publicly enabled profile.
+ */
+export async function resolveCatalogueEnquirySource(slug: string, now = new Date()) {
+  if (!(await partnerSalesSettings()).enabled) return null;
+  const profile = await prisma.partnerSalesProfile.findUnique({
+    where: { publicSlug: slug },
+    include: {
+      partnership: { include: { agreement: true } },
+      catalogueAssignments: {
+        where: {
+          status: "ACTIVE",
+          approvedAt: { not: null },
+          AND: [
+            { OR: [{ visibleFrom: null }, { visibleFrom: { lte: now } }] },
+            { OR: [{ visibleUntil: null }, { visibleUntil: { gt: now } }] },
+          ],
+        },
+        orderBy: { createdAt: "asc" },
+      },
+    },
+  });
+  if (!profile || !activeProfile(profile, now)) return null;
+  const items = profile.catalogueAssignments
+    .filter((assignment) => {
+      try {
+        assertPartnerCatalogueSourceSupported(assignment.sourceType);
+        return true;
+      } catch {
+        return false;
+      }
+    })
+    .map((assignment, index) => ({
+      id: assignment.id,
+      sourceType: assignment.sourceType,
+      sourceId: assignment.sourceId,
+      titleSnapshot: assignment.presentationTitle ?? catalogueSnapshotTitle(assignment.sourceSnapshot) ?? `Catalogue item ${index + 1}`,
+      presentationCopySnapshot: assignment.presentationCopy,
+      availabilityFingerprint: assignment.availabilityFingerprint,
+      sourceSnapshot: assignment.sourceSnapshot,
+    }));
+  if (!items.length) return null;
+  return {
+    id: null as string | null,
+    profileId: profile.id,
+    profile: { partnershipId: profile.partnershipId, contactEmail: profile.contactEmail, displayName: profile.displayName },
+    items,
+  };
+}
+
+/** Best available human title stored with an assignment's source evidence. */
+export function catalogueSnapshotTitle(snapshot: unknown) {
+  if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) return null;
+  const title = (snapshot as Record<string, unknown>).title ?? (snapshot as Record<string, unknown>).name;
+  return typeof title === "string" && title.trim() ? title.trim() : null;
 }

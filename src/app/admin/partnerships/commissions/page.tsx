@@ -1,3 +1,4 @@
+import { FlashNotice } from "@/components/ui/flash-notice";
 import Link from "next/link";
 import { prisma } from "@/lib/prisma";
 import { requirePermission } from "@/domain/auth/session";
@@ -5,7 +6,8 @@ import { AdminPage, EmptyState, MetricCard, Panel, StatusBadge, buttonClass, dan
 
 const label = (value: string) => value.replaceAll("_", " ").toLowerCase().replace(/(^|\s)\S/g, (character) => character.toUpperCase());
 
-export default async function PartnerCommissionQueue() {
+export default async function PartnerCommissionQueue({ searchParams }: { searchParams: Promise<{ status?: string; message?: string }> }) {
+  const query = await searchParams;
   await requirePermission("partner_sales.commission.manage");
   const commissions = await prisma.partnerCommission.findMany({
     where: { status: { not: "REVERSED" } },
@@ -32,6 +34,7 @@ export default async function PartnerCommissionQueue() {
 
   return (
     <AdminPage title="Partner commission ledger" description="Review evidence-backed commission balances. Every hold, adjustment, reversal and correction appends an immutable ledger entry; historical paid entries are never edited.">
+      <FlashNotice className="mb-4" message={query.message} status={query.status} successes={{ saved: "Commission ledger updated." }} />
       <div className="grid gap-3 sm:grid-cols-3">
         <MetricCard label="Payable" value={payable} detail="Completed and reconciled" />
         <MetricCard label="Held" value={held} detail="Requires an exception decision" />

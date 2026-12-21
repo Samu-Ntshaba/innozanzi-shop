@@ -93,7 +93,7 @@ describe("requirePartnerSalesContext", () => {
     mocks.findSetting.mockResolvedValue({ value: { enabled: false } });
 
     await expect(requirePartnerSalesContext()).rejects.toThrow(
-      "redirect:/unauthorized",
+      "redirect:/account/partner?notice=sales-unavailable",
     );
   });
 
@@ -107,7 +107,7 @@ describe("requirePartnerSalesContext", () => {
     mocks.findPartnerships.mockResolvedValue([partnership({ status })]);
 
     await expect(requirePartnerSalesContext()).rejects.toThrow(
-      "redirect:/unauthorized",
+      "redirect:/account/partner?notice=sales-unavailable",
     );
   });
 
@@ -117,7 +117,7 @@ describe("requirePartnerSalesContext", () => {
     ]);
 
     await expect(requirePartnerSalesContext()).rejects.toThrow(
-      "redirect:/unauthorized",
+      "redirect:/account/partner?notice=sales-unavailable",
     );
   });
 
@@ -127,7 +127,7 @@ describe("requirePartnerSalesContext", () => {
     ]);
 
     await expect(requirePartnerSalesContext()).rejects.toThrow(
-      "redirect:/unauthorized",
+      "redirect:/account/partner?notice=sales-unavailable",
     );
   });
 
@@ -142,7 +142,7 @@ describe("requirePartnerSalesContext", () => {
     ]);
 
     await expect(requirePartnerSalesContext()).rejects.toThrow(
-      "redirect:/unauthorized",
+      "redirect:/account/partner?notice=sales-unavailable",
     );
   });
 
@@ -151,7 +151,7 @@ describe("requirePartnerSalesContext", () => {
 
     await expect(
       requirePartnerSalesContext("unrelated-partnership"),
-    ).rejects.toThrow("redirect:/unauthorized");
+    ).rejects.toThrow("redirect:/account/partner?notice=sales-unavailable");
     expect(mocks.findPartnerships).toHaveBeenCalledWith(
       expect.objectContaining({ where: { userId: authContext.user.id } }),
     );
@@ -164,8 +164,25 @@ describe("requirePartnerSalesContext", () => {
     ]);
 
     await expect(requirePartnerSalesContext()).rejects.toThrow(
-      "redirect:/unauthorized",
+      "redirect:/account/partner?notice=sales-unavailable",
     );
+  });
+
+  it("resolves the active partnership when the user also holds historical partnerships", async () => {
+    mocks.findPartnerships.mockResolvedValue([
+      partnership({ id: "old-partnership", status: "TERMINATED", terminatedAt: new Date("2026-01-01T00:00:00.000Z") }),
+      partnership({ id: "current-partnership" }),
+    ]);
+
+    const result = await requirePartnerSalesContext();
+
+    expect(result.partnership.id).toBe("current-partnership");
+  });
+
+  it("sends users without any partnership to the application page", async () => {
+    mocks.findPartnerships.mockResolvedValue([]);
+
+    await expect(requirePartnerSalesContext()).rejects.toThrow("redirect:/account/partnership");
   });
 
   it("returns only the explicitly selected active authorized partnership", async () => {

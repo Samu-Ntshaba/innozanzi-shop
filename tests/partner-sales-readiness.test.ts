@@ -21,7 +21,9 @@ describe("partner sales operational readiness", () => {
     expect(admin).toContain("partnerSalesEnabled");
     const account = source("src/components/account/account-nav.tsx");
     expect(account).toContain("/account/partner/sales");
-    expect(source("src/app/account/layout.tsx")).toContain("partnerSalesSettings");
+    // Sales links appear only when the channel is on and the partner is fully authorised.
+    expect(source("src/app/account/layout.tsx")).toContain("partnerSalesReadiness");
+    expect(source("src/domain/partner-sales/access.ts")).toContain("partnerSalesSettings");
   });
 
   it("keeps public exports and partner projections free of internal economics", () => {

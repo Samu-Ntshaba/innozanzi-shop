@@ -77,7 +77,44 @@ describe("partner pricing calculations", () => {
     expect(result.deliveryTotal.eq(120)).toBe(true);
     expect(result.gateway).toBe("PAYFAST");
     expect(result.reserve.gt(0)).toBe(true);
-    expect(result.commissionAmount.eq(result.netSale.mul(0.1))).toBe(true);
+    // The partner margin is earned on net goods (excluding delivery), to the cent.
+    expect(result.commissionBasis.eq(result.subtotal)).toBe(true);
+    expect(result.netSale.gt(result.commissionBasis)).toBe(true);
+    expect(result.commissionAmount.eq(result.commissionBasis.mul(0.1).toDecimalPlaces(2))).toBe(true);
+    // The suggested price leaves Innozanzi at least its floor contribution after the margin.
+    expect(result.items[0].partnerFloorGrossUnit.gte(result.items[0].protectedGrossUnit)).toBe(true);
+    expect(result.items[0].approvedGrossUnit.eq(result.items[0].partnerFloorGrossUnit)).toBe(true);
+  });
+
+  it("suggests a partner-safe default price so a percentage margin never erodes the protected floor", () => {
+    const settings = { ...DEFAULT_COMMERCE, vatRegistered: true, vatPercent: 15 };
+    const withoutMargin = calculatePartnerPricing({ items: [item], settings, commissionMethod: "PERCENTAGE", commissionValue: 0 });
+    const withMargin = calculatePartnerPricing({ items: [item], settings, commissionMethod: "PERCENTAGE", commissionValue: 15 });
+    expect(withMargin.items[0].approvedGrossUnit.gt(withoutMargin.items[0].approvedGrossUnit)).toBe(true);
+    // Innozanzi keeps at least the contribution it would earn at the floor with no partner.
+    expect(withMargin.expectedContribution.gte(withoutMargin.contribution.minus("0.05"))).toBe(true);
+    // A margin larger than the floor's own margin cannot be paid at the floor
+    // price; the suggested default (above) avoids exactly this rejection.
+    expect(calculatePartnerPricing({ items: [item], settings, commissionMethod: "PERCENTAGE", commissionValue: 25 }).expectedContribution.gte(0)).toBe(true);
+    expect(() =>
+      calculatePartnerPricing({
+        items: [item],
+        settings,
+        commissionMethod: "PERCENTAGE",
+        commissionValue: 25,
+        approvedUnitPrices: { "item-1": withoutMargin.items[0].approvedGrossUnit },
+      }),
+    ).toThrow(/Raise the client price or lower the commission/);
+  });
+
+  it("rounds percentage commission to the cent", () => {
+    const result = calculatePartnerPricing({
+      items: [item],
+      commissionMethod: "PERCENTAGE",
+      commissionValue: 3.333,
+      approvedUnitPrices: { "item-1": "2999.99" },
+    });
+    expect(result.commissionAmount.decimalPlaces()).toBeLessThanOrEqual(2);
   });
 
   it("supports fixed commission defaults and denies negative post-commission contribution", () => {
@@ -118,7 +155,7 @@ describe("partner pricing calculations", () => {
       defaultCommissionMethod: "PERCENTAGE",
       defaultCommissionValue: 10,
       commissionOverrideReason: "Strategic account approval",
-      validUntil: new Date("2026-10-01T00:00:00.000Z"),
+      validUntil: new Date(Date.now() + 24 * 60 * 60 * 1000),
     });
     expect(override.commissionMethod).toBe("FIXED_AMOUNT");
     expect(override.commissionOverrideReason).toContain("Strategic");
@@ -154,7 +191,7 @@ describe("partner quote approval", () => {
     mocks.transaction.mockImplementation(async (callback: (client: typeof mocks) => unknown) => callback(mocks));
   });
 
-  it("exposes an error type for stale snapshots, self approval, and immutable versions", async () => {
+  it("exposes an error type, blocks self approval, and anchors versions to live evidence", async () => {
     const { approvePartnerQuotation, quotePartnerCase } = await import("@/domain/partner-sales/cases");
     expect(PartnerPricingError).toBeDefined();
     expect(approvePartnerQuotation).toBeTypeOf("function");
@@ -186,7 +223,17 @@ describe("partner quote approval", () => {
         quotations: [{ version: 1 }],
       }),
     });
-    await expect(approvePartnerQuotation({ caseId: ids.case }, actor)).rejects.toThrow("changed");
+    // Pricing always uses live cost and stock, so drift since the catalogue
+    // assignment no longer blocks approval; the version records the
+    // approval-time fingerprint that payment later re-verifies against.
+    await expect(approvePartnerQuotation({ caseId: ids.case }, actor)).resolves.toMatchObject({ quotationId: ids.quotation });
+    expect(mocks.quotation.create).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          items: { create: [expect.objectContaining({ sourceSnapshot: { availabilityFingerprint: "fp-2" } })] },
+        }),
+      }),
+    );
   });
 
   it("re-estimates the existing unpaid commission during a revision without inserting a duplicate", async () => {

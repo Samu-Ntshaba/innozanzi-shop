@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { consumeRateLimit } from "@/domain/auth/rate-limit";
-import { PartnerEnquiryError, resolveShowcaseRecord } from "@/domain/partner-sales/showcases";
+import { PartnerEnquiryError, resolveCatalogueEnquirySource, resolveShowcaseRecord } from "@/domain/partner-sales/showcases";
 import { stagePartnerSalesEvent } from "@/domain/partner-sales/communications";
 import { prisma } from "@/lib/prisma";
 import { partnerSalesSettings } from "@/domain/partner-sales/settings";
@@ -24,6 +24,7 @@ const itemSchema = z.object({ itemId: z.string().uuid(), quantity: z.coerce.numb
 
 const enquirySchema = z
   .object({
+    /** A showcase public id, or `catalogue:<partner-slug>` for the partner's public catalogue. */
     publicId: z.string().trim().min(3).max(100),
     accessToken: z.string().trim().max(512).optional(),
     companyName: plain(160),
@@ -43,6 +44,8 @@ const enquirySchema = z
 export type PartnerEnquiryInput = Omit<z.input<typeof enquirySchema>, "consent"> & {
   consent: boolean;
 };
+
+export const CATALOGUE_ENQUIRY_PREFIX = "catalogue:";
 
 function stableRequestNumbers(publicId: string, idempotencyKey: string) {
   const digest = createHash("sha256").update(`${publicId}:${idempotencyKey}`).digest("hex").slice(0, 20).toUpperCase();
@@ -86,11 +89,14 @@ export async function createPartnerEnquiry(rawInput: unknown, now = new Date()) 
   if (!limit.allowed) throw new PartnerEnquiryError(`Too many enquiries. Try again in ${limit.retryAfterSeconds} seconds.`);
 
   const numbers = stableRequestNumbers(input.publicId, input.idempotencyKey);
-  const showcase = await resolveShowcaseRecord(input.publicId, input.accessToken, now);
-  if (!showcase) throw new PartnerEnquiryError("This showcase is unavailable or has expired.");
+  const catalogueSlug = input.publicId.startsWith(CATALOGUE_ENQUIRY_PREFIX) ? input.publicId.slice(CATALOGUE_ENQUIRY_PREFIX.length) : null;
+  const showcase = catalogueSlug
+    ? await resolveCatalogueEnquirySource(catalogueSlug, now)
+    : await resolveShowcaseRecord(input.publicId, input.accessToken, now);
+  if (!showcase) throw new PartnerEnquiryError("This partner page is unavailable or the link has expired.");
   const itemById = new Map(showcase.items.map((item) => [item.id, item]));
   if (input.items.some((item) => !itemById.has(item.itemId))) {
-    throw new PartnerEnquiryError("One or more selected items are no longer available in this showcase.");
+    throw new PartnerEnquiryError("One or more selected items are no longer available. Refresh the page and try again.");
   }
   for (const item of showcase.items) assertPartnerCatalogueSourceSupported(item.sourceType);
 

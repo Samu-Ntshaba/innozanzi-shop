@@ -12,19 +12,28 @@ const links = [
   ["Orders & tracking", "/account/orders", "↗"],
   ["Returns & concerns", "/account/returns", "↩"],
   ["Support", "/account/support", "?"],
-  ["Partnership", "/account/partnership", "◇"],
 ] as const;
 
 const partnerSalesLinks = [
-  ["Partner sales", "/account/partner/sales", "PS"],
+  ["Quotation cases", "/account/partner/sales", "QC"],
+  ["Showcases", "/account/partner/showcases", "SC"],
   ["Partner orders", "/account/partner/orders", "PO"],
-  ["Partner payouts", "/account/partner/payouts", "₽"],
+  ["Payout statements", "/account/partner/payouts", "R"],
 ] as const;
 
-export function AccountNav({ showAdmin, showPartnership=false, showPartnerSales=false }: { showAdmin: boolean; showPartnership?:boolean; showPartnerSales?: boolean }) {
+/**
+ * `partnerState`: NONE → "Become a partner" (apply); APPLICANT → application
+ * status; PARTNER → the partner workspace, plus the sales tools when unlocked.
+ */
+export function AccountNav({ showAdmin, partnerState = "NONE", showPartnerSales = false }: { showAdmin: boolean; partnerState?: "NONE" | "APPLICANT" | "PARTNER"; showPartnerSales?: boolean }) {
   const pathname = usePathname();
-  const active = (href: string) => pathname === href || (href !== "/account" && pathname.startsWith(href + "/"));
-  const visibleLinks = [...links.filter(([,href])=>href!=="/account/partnership"||showPartnership), ...(showPartnerSales ? partnerSalesLinks : [])] as readonly (readonly [string, string, string])[];
+  const matches = (href: string) => pathname === href || (href !== "/account" && pathname.startsWith(href + "/"));
+  const partnerLink = partnerState === "PARTNER" ? ["Partner workspace", "/account/partner", "◆"] : partnerState === "APPLICANT" ? ["Partnership application", "/account/partnership", "◇"] : ["Become a partner", "/account/partnership", "◇"];
+  const visibleLinks = [...links, partnerLink, ...(partnerState === "PARTNER" && showPartnerSales ? partnerSalesLinks : [])] as readonly (readonly [string, string, string])[];
+  // Highlight only the most specific match, so /account/partner/sales does not
+  // also light up the Partner workspace entry.
+  const activeHref = visibleLinks.map(([, href]) => href).filter(matches).sort((a, b) => b.length - a.length)[0];
+  const active = (href: string) => href === activeHref;
   const current = visibleLinks.find(([, href]) => active(href))?.[0] ?? "Account menu";
   const items = <>
     {visibleLinks.map(([label, href, icon]) => (

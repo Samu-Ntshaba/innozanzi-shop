@@ -335,7 +335,7 @@ describe("partner enquiry route", () => {
       }),
     );
     expect(response.status).toBe(303);
-    expect(response.headers.get("location")).toMatch(/\/p\/acme-business\/s\/showcase-public-1\?submitted=1$/);
+    expect(response.headers.get("location")).toMatch(/\/p\/acme-business\/s\/showcase-public-1\?submitted=1#request-quotation$/);
     expect(response.headers.get("location")).not.toContain("email");
     expect(response.headers.get("location")).not.toContain("token");
   });

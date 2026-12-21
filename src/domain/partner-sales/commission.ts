@@ -51,13 +51,15 @@ export function calculatePartnerCommission({ method, value, netSale }: Calculate
 
   if (method === "PERCENTAGE") {
     if (approvedValue.greaterThan(100)) throw new Error("Percentage commission cannot exceed 100%.");
-    return sale.mul(approvedValue).div(100);
+    // Commission is money owed to a partner: settle it to the cent so the
+    // ledger, statements and payout totals always agree.
+    return sale.mul(approvedValue).div(100).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
   }
 
   if (approvedValue.greaterThan(sale)) {
     throw new Error("Fixed commission cannot exceed the net sale.");
   }
-  return approvedValue;
+  return approvedValue.toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
 }
 
 export function commissionEligibility(input: CommissionEligibilityInput): { eligible: boolean; reasons: CommissionEligibilityReason[] } {
