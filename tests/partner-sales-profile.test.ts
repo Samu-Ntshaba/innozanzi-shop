@@ -454,6 +454,8 @@ describe("partner sales profile service", () => {
       where: { id: PROFILE_ID, status: "ADMIN_REVIEW" },
       data: expect.objectContaining({
         status: "ACTIVE",
+        // Approval puts the storefront live; review had switched it off.
+        publicCatalogueEnabled: true,
         approvedById: ADMIN_ID,
         approvedAt: expect.any(Date),
       }),
@@ -498,6 +500,20 @@ describe("partner sales profile service", () => {
         reason: "Brand and legal details approved.",
       },
     }));
+  });
+
+  it("can approve a profile for showcases only, keeping the public storefront hidden", async () => {
+    mocks.profileFindUnique.mockResolvedValue({ ...existingProfile, status: "ADMIN_REVIEW" });
+    mocks.profileFindUniqueOrThrow.mockResolvedValue({ ...existingProfile, status: "ACTIVE" });
+
+    await transitionPartnerSalesProfile(
+      { partnershipId: PARTNERSHIP_ID, status: "ACTIVE", publicCatalogueEnabled: false },
+      actor,
+    );
+
+    expect(mocks.profileUpdateMany).toHaveBeenCalledWith(
+      expect.objectContaining({ data: expect.objectContaining({ status: "ACTIVE", publicCatalogueEnabled: false }) }),
+    );
   });
 
   it("does not transition or audit when the expected status changes concurrently", async () => {
@@ -664,7 +680,7 @@ describe("partner sales profile Admin page", () => {
 
     expect(html).toContain("Sales channel profile");
     expect(html).toContain("Onboarding readiness");
-    expect(html).toContain("Profile saved successfully");
+    expect(html).toContain("Storefront details saved.");
     expect(html).toContain("Co-branded preview");
     expect(html).toContain("https://assets.example/acme-logo.webp");
     expect(html).toContain(
@@ -672,9 +688,10 @@ describe("partner sales profile Admin page", () => {
     );
     expect(html).toContain('method="post"');
     expect(html).toContain('encType="multipart/form-data"');
-    expect(html).toContain("Approve &amp; activate");
-    expect(html).toContain("Request changes");
-    expect(html).toContain("Suspend channel");
+    expect(html).toContain("Approve and go live");
+    expect(html).toContain("Send back for changes");
+    expect(html).toContain("Suspend storefront");
+    expect(html).toContain('name="showcaseOnly"');
     expect(html).not.toContain("customCss");
   });
 

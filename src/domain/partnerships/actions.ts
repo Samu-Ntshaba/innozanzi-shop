@@ -102,13 +102,18 @@ export async function reviewPartnershipApplication(formData: FormData) {
 
 export async function changePartnershipStatus(formData: FormData) {
   const ctx = await requirePermission("partnership.partner.manage");
-  const { id, status, reason } = z
-    .object({ id: z.string().uuid(), status: z.enum(["APPROVED", "SUSPENDED", "TERMINATED"]), reason: z.string().trim().min(3).max(2000) })
-    .parse(Object.fromEntries(formData));
+  function backTo(state: string, message?: string): never {
+    redirect(`/admin/partnerships/partners/${encodeURIComponent(String(formData.get("id") ?? ""))}?status=${state}${message ? `&message=${encodeURIComponent(message)}` : ""}#access`);
+  }
+  const parsedStatus = z
+    .object({ id: z.string().uuid(), status: z.enum(["APPROVED", "SUSPENDED", "TERMINATED"]), reason: z.string().trim().min(3, "Give a reason of at least 3 characters.").max(2000) })
+    .safeParse(Object.fromEntries(formData));
+  if (!parsedStatus.success) backTo("error", parsedStatus.error.issues[0]?.message);
+  const { id, status, reason } = parsedStatus.data;
   if (status === "SUSPENDED") await requirePermission("partnership.partner.suspend");
   const partner = await prisma.partnership.findUniqueOrThrow({ where: { id }, include: { owner: true } });
-  if (partner.status === status) return;
-  if (partner.status === "TERMINATED") throw new Error("A terminated partnership cannot be changed. Register a new partnership instead.");
+  if (partner.status === status) backTo("error", `The partnership is already ${status.toLowerCase()}.`);
+  if (partner.status === "TERMINATED") backTo("error", "A terminated partnership cannot be changed. Register a new partnership instead.");
   await prisma.$transaction([
     prisma.partnership.update({
       where: { id },
@@ -142,6 +147,7 @@ export async function changePartnershipStatus(formData: FormData) {
   }
   revalidatePath("/admin/partnerships/partners");
   revalidatePath(`/admin/partnerships/partners/${id}`);
+  backTo("status-changed");
 }
 
 export type PartnerRequestFormState = { error?: string; fieldErrors?: Record<string, string> };

@@ -4,6 +4,7 @@ import { requirePermission } from "@/domain/auth/session";
 import {
   PartnerSalesProfileError,
   savePartnerSalesProfile,
+  setPartnerPublicCatalogue,
   transitionPartnerSalesProfile,
 } from "@/domain/partner-sales/profile-service";
 import { publicSiteUrl } from "@/lib/public-site-url";
@@ -20,6 +21,8 @@ const operationSchema = z.enum([
   "suspend",
   "reactivate",
   "close",
+  "catalogue-on",
+  "catalogue-off",
 ]);
 
 const transitionByOperation = {
@@ -77,12 +80,16 @@ export async function POST(
         actor,
       );
       target.searchParams.set("status", "saved");
+    } else if (operation === "catalogue-on" || operation === "catalogue-off") {
+      await setPartnerPublicCatalogue({ partnershipId, enabled: operation === "catalogue-on" }, actor);
+      target.searchParams.set("status", operation);
     } else {
       await transitionPartnerSalesProfile(
         {
           partnershipId,
           status: transitionByOperation[operation],
           reason: formData.get("reason"),
+          ...(operation === "approve" ? { publicCatalogueEnabled: formData.get("showcaseOnly") !== "on" } : {}),
         },
         actor,
       );

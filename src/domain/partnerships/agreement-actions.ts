@@ -3,6 +3,7 @@
 import { randomUUID } from "node:crypto";
 import { headers } from "next/headers";
 import { revalidatePath } from "next/cache";
+import { redirect } from "next/navigation";
 import { z } from "zod";
 import { requirePermission, requireUser } from "@/domain/auth/session";
 import { prisma } from "@/lib/prisma";
@@ -12,12 +13,13 @@ import { emailTemplates } from "@/integrations/email/templates";
 import { canActivateAgreement, canChangeAgreement } from "@/domain/partnerships/agreement-rules";
 import { commercialPdf } from "@/domain/documents/commercial-pdf";
 import { getDocumentBranding } from "@/domain/documents/branding";
+import { STANDARD_AGREEMENT_TITLE, standardAgreementBody } from "@/domain/partnerships/agreement-template";
 
 const agreementInput=z.object({partnershipId:z.string().uuid(),title:z.string().trim().min(5).max(200),body:z.string().trim().min(100).max(100_000),expiresAt:z.coerce.date().optional()});
 const signatureInput=z.object({agreementId:z.string().uuid(),legalName:z.string().trim().min(2).max(160),initials:z.string().trim().min(1).max(12),signatureText:z.string().trim().min(2).max(160),consent:z.literal("on")});
 const reference=()=>`AGR-${Date.now().toString(36).toUpperCase()}-${randomUUID().slice(0,4).toUpperCase()}`;
 
-export async function savePartnershipAgreementDraft(formData:FormData){
+async function savePartnershipAgreementDraftImpl(formData:FormData){
   const ctx=await requirePermission("partnership.partner.manage"),data=agreementInput.parse(Object.fromEntries(formData));
   const partner=await prisma.partnership.findUniqueOrThrow({where:{id:data.partnershipId},include:{agreement:{include:{versions:{orderBy:{version:"desc"},take:1}}},commercialTerms:true}});
   if(partner.agreement&&partner.agreement.status!=="DRAFT")throw new Error("Issued agreements cannot be edited. Create an amendment or renewal.");
@@ -31,16 +33,17 @@ export async function savePartnershipAgreementDraft(formData:FormData){
   revalidatePath(`/admin/partnerships/partners/${partner.id}`);
 }
 
-export async function issuePartnershipAgreement(formData:FormData){
+async function issuePartnershipAgreementImpl(formData:FormData){
   const ctx=await requirePermission("partnership.partner.manage"),agreementId=z.string().uuid().parse(formData.get("agreementId"));
   const agreement=await prisma.partnershipAgreement.findUniqueOrThrow({where:{id:agreementId},include:{partnership:{include:{owner:true}},versions:{where:{issuedAt:null},orderBy:{version:"desc"},take:1}}});
   const version=agreement.versions[0];if(agreement.status!=="DRAFT"||!version)throw new Error("Only the latest draft agreement can be issued.");
-  await enqueueEmail(emailTemplates.partnershipApplication(agreement.partnership.owner.email,agreement.partnership.owner.name??"Partner",agreement.agreementNumber,"AWAITING PARTNER SIGNATURE","Please review, initial and sign the agreement in your Partner Workspace."),agreement.partnership.owner.id);
   await prisma.$transaction([
     prisma.partnershipAgreement.update({where:{id:agreement.id},data:{status:"AWAITING_PARTNER_SIGNATURE"}}),
     prisma.partnershipAgreementVersion.update({where:{id:version.id},data:{issuedAt:new Date()}}),
     prisma.auditLog.create({data:{actorId:ctx.user.id,action:"partnership.agreement.issue",entityType:"PartnershipAgreement",entityId:agreement.id,after:{version:version.version}}}),
   ]);
+  // Email only after the agreement is actually issued.
+  await enqueueEmail(emailTemplates.partnershipApplication(agreement.partnership.owner.email,agreement.partnership.owner.name??"Partner",agreement.agreementNumber,"AWAITING PARTNER SIGNATURE","Please review, initial and sign the agreement in your Partner Workspace."),agreement.partnership.owner.id);
   revalidatePath(`/admin/partnerships/partners/${agreement.partnershipId}`);
 }
 
@@ -61,7 +64,7 @@ export async function signPartnershipAgreementAsPartner(formData:FormData){
   revalidatePath("/account/partner");
 }
 
-export async function signPartnershipAgreementInternally(formData:FormData){
+async function signPartnershipAgreementInternallyImpl(formData:FormData){
   const ctx=await requirePermission("partnership.application.approve"),data=signatureInput.parse(Object.fromEntries(formData));
   const agreement=await prisma.partnershipAgreement.findFirst({where:{id:data.agreementId,status:"AWAITING_INTERNAL_SIGNATURE"},include:{versions:{orderBy:{version:"desc"},take:1},partnership:{include:{owner:true}},signatures:true}});
   if(!agreement?.versions[0])throw new Error("Agreement version not found.");
@@ -116,4 +119,86 @@ export async function uploadOfflineSignedAgreement(formData:FormData){
   const uploaded=await storage.storage.from(bucket).upload(path,file,{contentType:file.type});if(uploaded.error)throw uploaded.error;
   try{await prisma.$transaction(async tx=>{const document=await tx.uploadedDocument.create({data:{bucket,path,originalName:file.name,mimeType:file.type,size:file.size,isPrivate:true}});await tx.partnershipChange.update({where:{id:change.id},data:{status:"COMPLETED_OFFLINE",approvedById:ctx.user.id,approvedAt:new Date(),effectiveAt:new Date(),offlineSignedDocumentId:document.id}});await tx.partnershipAgreement.update({where:{id:change.agreementId},data:{status:"ACTIVE",effectiveAt:new Date(),expiresAt:change.newExpiryAt??change.agreement.expiresAt}});await tx.auditLog.create({data:{actorId:ctx.user.id,action:"partnership.agreement.offline-upload",entityType:"PartnershipChange",entityId:change.id,after:{documentId:document.id,originalName:file.name}}})})}catch(error){await storage.storage.from(bucket).remove([path]);throw error}
   revalidatePath(`/admin/partnerships/partners/${change.partnershipId}`);
+}
+
+function isNextControlFlow(error: unknown) {
+  return typeof error === "object" && error !== null && "digest" in error && typeof (error as { digest?: unknown }).digest === "string" && (error as { digest: string }).digest.startsWith("NEXT_");
+}
+
+function agreementErrorMessage(error: unknown) {
+  if (error instanceof z.ZodError) {
+    const field = String(error.issues[0]?.path[0] ?? "");
+    const labels: Record<string, string> = {
+      title: "Give the agreement a title of at least 5 characters.",
+      body: "The agreement wording must be at least 100 characters.",
+      legalName: "Enter the signer's full legal name.",
+      initials: "Enter the signer's initials.",
+      signatureText: "Type the signer's full name as the signature.",
+      consent: "Tick the box to confirm you are authorised to sign.",
+      expiresAt: "Choose a valid expiry date.",
+    };
+    return labels[field] ?? "Check the details and try again.";
+  }
+  return error instanceof Error ? error.message : "The agreement could not be updated.";
+}
+
+async function partnershipIdFor(formData: FormData) {
+  const direct = String(formData.get("partnershipId") ?? "");
+  if (direct) return direct;
+  const agreementId = String(formData.get("agreementId") ?? "");
+  if (!agreementId) return null;
+  return (await prisma.partnershipAgreement.findUnique({ where: { id: agreementId }, select: { partnershipId: true } }))?.partnershipId ?? null;
+}
+
+async function withAgreementFeedback(formData: FormData, success: string, run: (formData: FormData) => Promise<void>) {
+  const partnershipId = await partnershipIdFor(formData);
+  const page = partnershipId ? `/admin/partnerships/partners/${partnershipId}/agreement` : "/admin/partnerships/partners";
+  try {
+    await run(formData);
+  } catch (error) {
+    if (isNextControlFlow(error)) throw error;
+    redirect(`${page}?status=error&message=${encodeURIComponent(agreementErrorMessage(error))}`);
+  }
+  revalidatePath(page);
+  redirect(`${page}?status=${success}`);
+}
+
+export async function savePartnershipAgreementDraft(formData: FormData) {
+  await withAgreementFeedback(formData, "draft", savePartnershipAgreementDraftImpl);
+}
+
+export async function issuePartnershipAgreement(formData: FormData) {
+  await withAgreementFeedback(formData, "sent", issuePartnershipAgreementImpl);
+}
+
+export async function signPartnershipAgreementInternally(formData: FormData) {
+  await withAgreementFeedback(formData, "active", signPartnershipAgreementInternallyImpl);
+}
+
+/**
+ * One click: save the standard (or edited) wording as the next draft version
+ * and issue it for the partner's signature.
+ */
+export async function sendPartnershipAgreement(formData: FormData) {
+  await withAgreementFeedback(formData, "sent", async (data) => {
+    const partnershipId = z.string().uuid().parse(data.get("partnershipId"));
+    const partner = await prisma.partnership.findUniqueOrThrow({
+      where: { id: partnershipId },
+      include: { owner: true, partnershipType: true, agreement: true },
+    });
+    if (partner.agreement && partner.agreement.status !== "DRAFT") {
+      throw new Error("An agreement has already been sent. Use an amendment or renewal to change it.");
+    }
+    const draft = new FormData();
+    draft.set("partnershipId", partner.id);
+    draft.set("title", String(data.get("title") || STANDARD_AGREEMENT_TITLE));
+    draft.set("body", String(data.get("body") || standardAgreementBody(partner.owner.name ?? partner.owner.email, partner.partnershipType.name)));
+    const expiresAt = String(data.get("expiresAt") ?? "");
+    if (expiresAt) draft.set("expiresAt", expiresAt);
+    await savePartnershipAgreementDraftImpl(draft);
+    const agreement = await prisma.partnershipAgreement.findUniqueOrThrow({ where: { partnershipId: partner.id }, select: { id: true } });
+    const issue = new FormData();
+    issue.set("agreementId", agreement.id);
+    await issuePartnershipAgreementImpl(issue);
+  });
 }
