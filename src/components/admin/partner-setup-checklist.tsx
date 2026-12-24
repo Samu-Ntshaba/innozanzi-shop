@@ -8,7 +8,7 @@ export function PartnerSetupChecklist({ setup, compact = false }: { setup: Partn
     <section className="border border-slate-300 bg-white shadow-sm">
       <header className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-4 py-3">
         <div>
-          <h2 className="font-semibold text-slate-950">{setup.selling ? "This partner is selling" : "Get this partner selling"}</h2>
+          <h2 className="font-semibold text-slate-950">{setup.selling ? "Ready: this partner can order packages" : "Get this partner selling"}</h2>
           <p className="text-xs text-slate-500">
             {setup.doneCount} of {setup.steps.length} steps done
           </p>

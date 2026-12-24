@@ -13,7 +13,8 @@ import { emailTemplates } from "@/integrations/email/templates";
 import { canActivateAgreement, canChangeAgreement } from "@/domain/partnerships/agreement-rules";
 import { commercialPdf } from "@/domain/documents/commercial-pdf";
 import { getDocumentBranding } from "@/domain/documents/branding";
-import { STANDARD_AGREEMENT_TITLE, standardAgreementBody } from "@/domain/partnerships/agreement-template";
+import { initialsFrom, issuePartnerAgreement, validSignatureImage } from "@/domain/partnerships/agreement-service";
+import { sendStaffEmail } from "@/domain/notifications/role-email";
 
 const agreementInput=z.object({partnershipId:z.string().uuid(),title:z.string().trim().min(5).max(200),body:z.string().trim().min(100).max(100_000),expiresAt:z.coerce.date().optional()});
 const signatureInput=z.object({agreementId:z.string().uuid(),legalName:z.string().trim().min(2).max(160),initials:z.string().trim().min(1).max(12),signatureText:z.string().trim().min(2).max(160),consent:z.literal("on")});
@@ -52,16 +53,27 @@ async function signatureMetadata(){
 }
 
 export async function signPartnershipAgreementAsPartner(formData:FormData){
-  const ctx=await requireUser(),data=signatureInput.parse(Object.fromEntries(formData));
-  const agreement=await prisma.partnershipAgreement.findFirst({where:{id:data.agreementId,status:"AWAITING_PARTNER_SIGNATURE",partnership:{userId:ctx.user.id}},include:{versions:{orderBy:{version:"desc"},take:1},partnership:true}});
-  if(!agreement?.versions[0])throw new Error("This agreement is not available for partner signature.");
+  const ctx=await requireUser();
+  function back(status:string,message?:string):never{redirect(`/account/partner/agreement?status=${status}${message?`&message=${encodeURIComponent(message)}`:""}`);}
+  const parsed=z.object({agreementId:z.string().uuid(),legalName:z.string().trim().min(2,"Enter your full legal name.").max(160),consent:z.literal("on",{message:"Tick the box to confirm you agree to the terms."})}).safeParse(Object.fromEntries(formData));
+  if(!parsed.success)back("error",parsed.error.issues[0]?.message);
+  const data=parsed.data;
+  const signatureEntry=formData.get("signatureImage");
+  if(!validSignatureImage(signatureEntry))back("error","Draw your signature in the box before signing.");
+  const signatureImage:string=signatureEntry;
+  const agreement=await prisma.partnershipAgreement.findFirst({where:{id:data.agreementId,status:"AWAITING_PARTNER_SIGNATURE",partnership:{userId:ctx.user.id}},include:{versions:{orderBy:{version:"desc"},take:1},partnership:{select:{id:true,partnerNumber:true}}}});
+  if(!agreement?.versions[0])back("error","This agreement is not waiting for your signature.");
   const metadata=await signatureMetadata();
   await prisma.$transaction([
-    prisma.partnershipAgreementSignature.create({data:{agreementId:agreement.id,versionId:agreement.versions[0].id,signerId:ctx.user.id,signerRole:"PARTNER",legalName:data.legalName,initials:data.initials.toUpperCase(),signatureText:data.signatureText,consentText:"I confirm that I reviewed, initialled and agree to this version of the partnership agreement.",...metadata}}),
+    prisma.partnershipAgreementSignature.create({data:{agreementId:agreement.id,versionId:agreement.versions[0].id,signerId:ctx.user.id,signerRole:"PARTNER",legalName:data.legalName,initials:initialsFrom(data.legalName),signatureText:data.legalName,signatureImage,consentText:"I have read and agree to be bound by this version of the Innozanzi Sales Partner Agreement, and I sign it electronically.",...metadata}}),
     prisma.partnershipAgreement.update({where:{id:agreement.id},data:{status:"AWAITING_INTERNAL_SIGNATURE"}}),
-    prisma.auditLog.create({data:{actorId:ctx.user.id,action:"partnership.agreement.partner-sign",entityType:"PartnershipAgreement",entityId:agreement.id,after:{version:agreement.versions[0].version,legalName:data.legalName}}}),
+    prisma.auditLog.create({data:{actorId:ctx.user.id,action:"partnership.agreement.partner-sign",entityType:"PartnershipAgreement",entityId:agreement.id,after:{version:agreement.versions[0].version,legalName:data.legalName,drawnSignature:true}}}),
   ]);
+  try{
+    await sendStaffEmail("PARTNERSHIP_APPLICATION",emailTemplates.partnerSignedAlert(agreement.partnership.partnerNumber,data.legalName,`/admin/partnerships/partners/${agreement.partnership.id}/agreement`));
+  }catch(error){console.error("Partner signed; staff notification failed.",error);}
   revalidatePath("/account/partner");
+  back("signed");
 }
 
 async function signPartnershipAgreementInternallyImpl(formData:FormData){
@@ -72,7 +84,7 @@ async function signPartnershipAgreementInternallyImpl(formData:FormData){
   if(!canActivateAgreement(prospective,agreement.versions[0].id))throw new Error("The partner must sign this exact agreement version first.");
   const metadata=await signatureMetadata(),now=new Date(),partnerSignature=agreement.signatures.find(item=>item.versionId===agreement.versions[0].id&&item.signerRole==="PARTNER")!;
   const branding=await getDocumentBranding();
-  const pdf=commercialPdf({title:"SIGNED PARTNERSHIP AGREEMENT",number:agreement.agreementNumber,customer:agreement.partnership.owner.name??agreement.partnership.owner.email,email:agreement.partnership.owner.email,issueDate:now,dueDate:agreement.expiresAt??undefined,lines:[],notes:`${agreement.versions[0].body}\n\nSIGNATURES\nPartner: ${partnerSignature.legalName} (${partnerSignature.initials}) — signed ${partnerSignature.signedAt.toLocaleString("en-ZA")}\nInnozanzi: ${data.legalName} (${data.initials.toUpperCase()}) — signed ${now.toLocaleString("en-ZA")}\n\nBoth signatures apply to version ${agreement.versions[0].version}.`},branding);
+  const pdf=commercialPdf({title:"SIGNED PARTNERSHIP AGREEMENT",number:agreement.agreementNumber,customer:agreement.partnership.owner.name??agreement.partnership.owner.email,email:agreement.partnership.owner.email,issueDate:now,dueDate:agreement.expiresAt??undefined,lines:[],notes:`${agreement.versions[0].body}\n\nSIGNATURES\nPartner: ${partnerSignature.legalName} (${partnerSignature.initials}) — signed ${partnerSignature.signedAt.toLocaleString("en-ZA")}${partnerSignature.signatureImage?" with a drawn electronic signature held on record":""}\nInnozanzi: ${data.legalName} (${data.initials.toUpperCase()}) — signed ${now.toLocaleString("en-ZA")}\n\nBoth signatures apply to version ${agreement.versions[0].version}.`},branding);
   await prisma.$transaction([
     prisma.partnershipAgreementSignature.create({data:{agreementId:agreement.id,versionId:agreement.versions[0].id,signerId:ctx.user.id,signerRole:"INNOZANZI",legalName:data.legalName,initials:data.initials.toUpperCase(),signatureText:data.signatureText,consentText:"I am authorised to sign this agreement for Innozanzi and approve this exact version.",...metadata}}),
     prisma.partnershipAgreement.update({where:{id:agreement.id},data:{status:"ACTIVE",activatedAt:now,effectiveAt:now}}),
@@ -80,7 +92,7 @@ async function signPartnershipAgreementInternallyImpl(formData:FormData){
     prisma.partnership.update({where:{id:agreement.partnershipId},data:{status:"APPROVED"}}),
     prisma.auditLog.create({data:{actorId:ctx.user.id,action:"partnership.agreement.internal-sign",entityType:"PartnershipAgreement",entityId:agreement.id,after:{version:agreement.versions[0].version,activatedAt:now.toISOString()}}}),
   ]);
-  await enqueueEmail(emailTemplates.partnershipApplication(agreement.partnership.owner.email,agreement.partnership.owner.name??"Partner",agreement.agreementNumber,"ACTIVE","Both parties have signed the agreement. The completed agreement is available in your Partner Workspace."),agreement.partnership.owner.id);
+  await enqueueEmail(emailTemplates.partnershipApplication(agreement.partnership.owner.email,agreement.partnership.owner.name??"Partner",agreement.agreementNumber,"ACTIVE","Welcome aboard! Your agreement is active and your partner packages are now open in your Partner workspace."),agreement.partnership.owner.id);
   revalidatePath(`/admin/partnerships/partners/${agreement.partnershipId}`);
 }
 
@@ -181,24 +193,31 @@ export async function signPartnershipAgreementInternally(formData: FormData) {
  */
 export async function sendPartnershipAgreement(formData: FormData) {
   await withAgreementFeedback(formData, "sent", async (data) => {
+    const ctx = await requirePermission("partnership.partner.manage");
     const partnershipId = z.string().uuid().parse(data.get("partnershipId"));
-    const partner = await prisma.partnership.findUniqueOrThrow({
-      where: { id: partnershipId },
-      include: { owner: true, partnershipType: true, agreement: true },
+    const expires = String(data.get("expiresAt") ?? "");
+    const issued = await issuePartnerAgreement({
+      partnershipId,
+      actorId: ctx.user.id,
+      title: String(data.get("title") ?? ""),
+      body: String(data.get("body") ?? ""),
+      expiresAt: expires ? new Date(expires) : null,
     });
-    if (partner.agreement && partner.agreement.status !== "DRAFT") {
-      throw new Error("An agreement has already been sent. Use an amendment or renewal to change it.");
-    }
-    const draft = new FormData();
-    draft.set("partnershipId", partner.id);
-    draft.set("title", String(data.get("title") || STANDARD_AGREEMENT_TITLE));
-    draft.set("body", String(data.get("body") || standardAgreementBody(partner.owner.name ?? partner.owner.email, partner.partnershipType.name)));
-    const expiresAt = String(data.get("expiresAt") ?? "");
-    if (expiresAt) draft.set("expiresAt", expiresAt);
-    await savePartnershipAgreementDraftImpl(draft);
-    const agreement = await prisma.partnershipAgreement.findUniqueOrThrow({ where: { partnershipId: partner.id }, select: { id: true } });
-    const issue = new FormData();
-    issue.set("agreementId", agreement.id);
-    await issuePartnershipAgreementImpl(issue);
+    if (!issued) throw new Error("An agreement has already been sent. Use an amendment or renewal to change it.");
+  });
+}
+
+/** One click: Innozanzi accepts the partner's signed agreement, signing as the logged-in admin. */
+export async function acceptPartnerAgreement(formData: FormData) {
+  await withAgreementFeedback(formData, "active", async (data) => {
+    const ctx = await requirePermission("partnership.application.approve");
+    const name = ctx.user.name?.trim() || ctx.user.email;
+    const sign = new FormData();
+    sign.set("agreementId", String(data.get("agreementId") ?? ""));
+    sign.set("legalName", name);
+    sign.set("initials", initialsFrom(name));
+    sign.set("signatureText", name);
+    sign.set("consent", "on");
+    await signPartnershipAgreementInternallyImpl(sign);
   });
 }

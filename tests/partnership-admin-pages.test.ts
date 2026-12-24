@@ -25,6 +25,7 @@ vi.mock("@/lib/prisma", () => ({
     user: { findMany: mocks.userFindMany },
     partnership: { findUnique: mocks.partnershipFindUnique },
     partnerCatalogueAssignment: { count: mocks.assignmentCount },
+    partnerPackage: { count: mocks.assignmentCount },
     siteSetting: { findUnique: mocks.settingFindUnique },
   },
 }));
@@ -140,6 +141,7 @@ describe("partner record page", () => {
         status: "CONDITIONALLY_APPROVED",
         suspendedAt: null,
         terminatedAt: null,
+        packageTier: "SMALL",
         agreement: null,
         salesProfile: null,
       };
@@ -154,14 +156,16 @@ describe("partner record page", () => {
         benefits: [],
         commercialTerms: [],
         requests: [request()],
+        packageOrders: [],
         reviews: [],
       };
     });
     const html = renderToStaticMarkup(await PartnerDetail({ params: Promise.resolve({ id: PARTNERSHIP_ID }), searchParams: Promise.resolve({}) }));
     expect(html).toContain("Get this partner selling");
-    expect(html).toContain("Agreement sent to partner");
+    expect(html).toContain("Agreement sent");
     expect(html).toContain("Send agreement →");
-    expect(html).toContain("Respond →");
+    expect(html).toContain('name="tier"');
+    expect(html).toContain("No package orders yet.");
     // Term types post enum values the server accepts.
     expect(html).toContain('value="STANDARD_DISCOUNT"');
   });

@@ -15,7 +15,7 @@ import {
   createPartnershipChange,
   savePartnershipAgreementDraft,
   sendPartnershipAgreement,
-  signPartnershipAgreementInternally,
+  acceptPartnerAgreement,
   uploadOfflineSignedAgreement,
 } from "@/domain/partnerships/agreement-actions";
 import { STANDARD_AGREEMENT_TITLE, standardAgreementBody } from "@/domain/partnerships/agreement-template";
@@ -76,7 +76,7 @@ export default async function AgreementPage({
         successes={{
           sent: "Agreement sent. The partner has been emailed and can sign it in their Partner workspace.",
           draft: "Draft saved. Send it when you are ready.",
-          active: "Agreement signed by both sides and now active.",
+          active: "Partner accepted. Their agreement is active and their packages are open.",
         }}
       />
             Back to partner
@@ -132,25 +132,15 @@ export default async function AgreementPage({
             </Panel>
           ) : null}
           {agreement?.status === "AWAITING_INTERNAL_SIGNATURE" ? (
-            <Panel title="Countersign to activate" description="The partner has signed. Your signature activates the agreement and unlocks their sales tools.">
-              <form action={signPartnershipAgreementInternally} className="grid gap-3 sm:grid-cols-2">
+            <Panel title="The partner has signed" description="Check their signature on the right, then accept. Their packages open immediately.">
+              <form action={acceptPartnerAgreement} className="grid gap-3">
                 <input type="hidden" name="agreementId" value={agreement.id} />
-                <label className="text-sm font-semibold">
-                  Your full legal name
-                  <input className={`${inputClass} mt-1 w-full`} defaultValue={ctx.user.name ?? ""} name="legalName" required />
-                </label>
-                <label className="text-sm font-semibold">
-                  Initials
-                  <input className={`${inputClass} mt-1 w-full`} name="initials" required />
-                </label>
-                <label className="text-sm font-semibold sm:col-span-2">
-                  Signature (type your full name)
-                  <input className={`${inputClass} mt-1 w-full`} name="signatureText" required />
-                </label>
-                <label className="flex gap-2 border p-3 text-sm sm:col-span-2">
-                  <input name="consent" type="checkbox" required />I am authorised to sign for Innozanzi.
-                </label>
-                <button className={`${buttonClass} sm:col-span-2`}>Sign and activate agreement</button>
+                <p className="text-sm text-slate-700">
+                  You will sign for Innozanzi as <strong>{ctx.user.name ?? ctx.user.email}</strong>.
+                </p>
+                <div>
+                  <button className="bg-emerald-700 px-5 py-2.5 font-bold text-white hover:bg-emerald-800">Accept partner and open packages</button>
+                </div>
               </form>
             </Panel>
           ) : null}
@@ -200,10 +190,12 @@ export default async function AgreementPage({
                     className="mb-3 border-l-2 border-emerald-500 pl-3 text-sm"
                     key={signature.id}
                   >
-                    <strong>{signature.signerRole}</strong>
-                    <p>
-                      {signature.legalName} ({signature.initials})
-                    </p>
+                    <strong>{signature.signerRole === "PARTNER" ? "Partner" : "Innozanzi"}</strong>
+                    <p>{signature.legalName}</p>
+                    {signature.signatureImage ? (
+                      // eslint-disable-next-line @next/next/no-img-element
+                      <img alt={`Signature of ${signature.legalName}`} className="mt-1 h-16 w-auto border border-slate-200 bg-white" src={signature.signatureImage} />
+                    ) : null}
                     <p className="text-xs text-slate-500">
                       {signature.signedAt.toLocaleString("en-ZA")}
                     </p>

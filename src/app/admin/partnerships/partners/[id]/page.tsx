@@ -6,6 +6,8 @@ import { FlashNotice } from "@/components/ui/flash-notice";
 import { requirePermission } from "@/domain/auth/session";
 import { changePartnershipStatus } from "@/domain/partnerships/actions";
 import { addPartnerBenefit, addPartnerCommercialTerm } from "@/domain/partnerships/admin-actions";
+import { setPartnerPackageTier } from "@/domain/partner-packages/actions";
+import { partnerPackageTier } from "@/domain/partner-packages/service";
 import { partnerSetup } from "@/domain/partnerships/setup";
 import { partnerTierForPartnership } from "@/domain/partner-sales/tier-service";
 import { prisma } from "@/lib/prisma";
@@ -22,7 +24,6 @@ const TERM_TYPES: { value: string; label: string }[] = [
   { value: "OTHER", label: "Other" },
 ];
 
-const OPEN_REQUEST = ["SUBMITTED", "RECEIVED", "ASSIGNED", "SOURCING", "AWAITING_SUPPLIER", "RESPONSE_READY", "CHANGES_REQUESTED"];
 
 export default async function PartnerDetail({
   params,
@@ -43,13 +44,15 @@ export default async function PartnerDetail({
       benefits: true,
       commercialTerms: true,
       requests: { orderBy: { createdAt: "desc" }, take: 10 },
+      packageOrders: { orderBy: { createdAt: "desc" }, take: 10, include: { package: { select: { name: true } }, quotation: { select: { quotationNumber: true, status: true } } } },
       reviews: { orderBy: { dueAt: "asc" } },
     },
   });
   if (!partner) notFound();
-  const [setup, tier] = await Promise.all([
+  const [setup, tier, size] = await Promise.all([
     partnerSetup(partner.id),
     partnerTierForPartnership(partner.id).catch(() => null),
+    partnerPackageTier(partner),
   ]);
   const business = partner.sourceApplication.tradingName ?? partner.sourceApplication.registeredBusinessName;
   const base = `/admin/partnerships/partners/${partner.id}`;
@@ -62,7 +65,6 @@ export default async function PartnerDetail({
         <>
           <Link className={secondaryButtonClass} href={`${base}/agreement`}>Agreement</Link>
           <Link className={secondaryButtonClass} href={`${base}/sales-channel`}>Storefront</Link>
-          <Link className={secondaryButtonClass} href={`${base}/sales-channel/catalogue`}>Products</Link>
           <StatusBadge value={partner.status} />
         </>
       }
@@ -70,48 +72,73 @@ export default async function PartnerDetail({
       <FlashNotice
         message={query.message}
         status={query.status}
-        successes={{ term: "Commercial term added.", benefit: "Benefit added.", "status-changed": "Partnership status updated and the partner notified." }}
+        successes={{ term: "Commercial term added.", benefit: "Benefit added.", tier: "Business size updated. Their packages changed to match.", "status-changed": "Partnership status updated and the partner notified." }}
       />
       {setup ? <PartnerSetupChecklist setup={setup} /> : null}
 
       <div className="grid gap-4 xl:grid-cols-[1.5fr_.7fr]">
-        <Panel
-          title="Product requests"
-          actions={<Link className="text-sm font-semibold text-sky-700" href="/admin/partnerships/requests">All requests →</Link>}
-        >
-          {partner.requests.length ? (
-            <table className={tableClass}>
-              <thead>
-                <tr>
-                  <th>Request</th>
-                  <th>Date</th>
-                  <th>Status</th>
-                  <th />
-                </tr>
-              </thead>
-              <tbody>
-                {partner.requests.map((request) => (
-                  <tr key={request.id}>
-                    <td>
-                      <span className="font-semibold">{request.title}</span>
-                      <br />
-                      <span className="text-xs text-slate-500">{request.requestNumber}</span>
-                    </td>
-                    <td>{request.createdAt.toLocaleDateString("en-ZA")}</td>
-                    <td><StatusBadge value={request.status} /></td>
-                    <td className="text-right">
-                      <Link className="font-semibold text-sky-700" href={`/admin/partnerships/requests/${request.id}`}>
-                        {OPEN_REQUEST.includes(request.status) ? "Respond →" : "Open →"}
-                      </Link>
-                    </td>
+        <div className="space-y-4">
+          <section className="border border-slate-300 bg-white p-4 shadow-sm" id="size">
+            <h2 className="font-semibold text-slate-950">Business size</h2>
+            <p className="text-xs text-slate-500">Decides which packages this partner sees.</p>
+            <form action={setPartnerPackageTier} className="mt-3 flex flex-wrap items-center gap-2">
+              <input name="partnershipId" type="hidden" value={partner.id} />
+              {(["SMALL", "MEDIUM", "BIG"] as const).map((value) => (
+                <label className="flex cursor-pointer items-center gap-2 border border-slate-300 px-3 py-2 text-sm font-semibold has-[:checked]:border-sky-700 has-[:checked]:bg-sky-50" key={value}>
+                  <input defaultChecked={(partner.packageTier ?? size) === value} name="tier" type="radio" value={value} />
+                  {value === "SMALL" ? "Small" : value === "MEDIUM" ? "Medium" : "Big"}
+                </label>
+              ))}
+              <button className={secondaryButtonClass}>Save size</button>
+              {!partner.packageTier ? <span className="text-xs text-amber-700">Not set yet: suggested from their sales.</span> : null}
+            </form>
+          </section>
+          <Panel title="Package orders" actions={<Link className="text-sm font-semibold text-sky-700" href="/admin/partnerships/packages">Packages →</Link>}>
+            {partner.packageOrders.length ? (
+              <table className={tableClass}>
+                <thead>
+                  <tr>
+                    <th>Package</th>
+                    <th>Date</th>
+                    <th>They paid</th>
+                    <th>Quotation</th>
                   </tr>
+                </thead>
+                <tbody>
+                  {partner.packageOrders.map((order) => (
+                    <tr key={order.id}>
+                      <td>
+                        {order.quantity} × {order.package.name}
+                      </td>
+                      <td>{order.createdAt.toLocaleDateString("en-ZA")}</td>
+                      <td>{formatZar(order.partnerTotal.toString())}</td>
+                      <td>
+                        {order.quotation.quotationNumber} <StatusBadge value={order.quotation.status} />
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            ) : (
+              <p className="text-sm text-slate-500">No package orders yet.</p>
+            )}
+          </Panel>
+          {partner.requests.length ? (
+            <details className="border border-slate-300 bg-white shadow-sm">
+              <summary className="cursor-pointer px-4 py-3 font-semibold">Older product requests ({partner.requests.length})</summary>
+              <ul className="divide-y border-t border-slate-200 text-sm">
+                {partner.requests.map((request) => (
+                  <li className="flex items-center justify-between gap-2 px-4 py-2" key={request.id}>
+                    <Link className="text-sky-700" href={`/admin/partnerships/requests/${request.id}`}>
+                      {request.title}
+                    </Link>
+                    <StatusBadge value={request.status} />
+                  </li>
                 ))}
-              </tbody>
-            </table>
-          ) : (
-            <p className="text-sm text-slate-500">No product requests yet.</p>
-          )}
-        </Panel>
+              </ul>
+            </details>
+          ) : null}
+        </div>
 
         <Panel title="Contact">
           <dl className="space-y-2 text-sm">

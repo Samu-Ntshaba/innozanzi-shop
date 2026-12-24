@@ -60,7 +60,7 @@ export function Panel({
   );
 }
 
-const positive = ["PAID", "ACCEPTED", "APPROVED", "ISSUED", "COMPLETED", "VERIFIED", "WON", "DELIVERED", "ACTIVE"];
+const positive = ["PAID", "ACCEPTED", "APPROVED", "LIVE", "ISSUED", "COMPLETED", "VERIFIED", "WON", "DELIVERED", "ACTIVE"];
 const attention = ["PENDING", "OPEN", "IN_REVIEW", "UNDER_REVIEW", "PENDING_APPROVAL", "AWAITING_APPROVAL", "DRAFT", "SUBMITTED", "RECEIVED"];
 const negative = ["REJECTED", "FAILED", "CANCELLED", "SUSPENDED", "TERMINATED", "EXPIRED", "LOST"];
 

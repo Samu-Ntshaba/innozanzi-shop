@@ -1,5 +1,5 @@
 "use server";
-import{revalidatePath}from"next/cache";import{redirect}from"next/navigation";import{z}from"zod";import{prisma}from"@/lib/prisma";import{requirePermission,requireUser}from"@/domain/auth/session";import{enqueueEmail}from"@/integrations/email/outbox";import{emailTemplates}from"@/integrations/email/templates";import{sendStaffEmail}from"@/domain/notifications/role-email";import{requestSchema}from"./schemas";import{partnerNumber,partnerRequestNumber,partnershipEligibility,reviewDate}from"./service";
+import{revalidatePath}from"next/cache";import{redirect}from"next/navigation";import{z}from"zod";import{prisma}from"@/lib/prisma";import{requirePermission,requireUser}from"@/domain/auth/session";import{enqueueEmail}from"@/integrations/email/outbox";import{emailTemplates}from"@/integrations/email/templates";import{sendStaffEmail}from"@/domain/notifications/role-email";import{requestSchema}from"./schemas";import{partnerNumber,partnerRequestNumber,partnershipEligibility,reviewDate}from"./service";import{issuePartnerAgreement}from"./agreement-service";
 export async function submitPartnershipApplication(_previous:{error?:string},formData:FormData):Promise<{error?:string}>{const ctx=await requireUser();const parsed=z.string().uuid().safeParse(formData.get("id"));if(!parsed.success)return{error:"Application draft not found."};const id=parsed.data;const accepted=formData.get("termsAccepted")==="on"&&formData.get("accuracyDeclared")==="on"&&formData.get("verificationConsent")==="on";if(!accepted)return{error:"Accept the terms, accuracy declaration and verification consent."};const eligibility=await partnershipEligibility(ctx.user.id);if(!eligibility.eligible)return{error:eligibility.reasons.join(" ")};const app=await prisma.partnershipApplication.findFirst({where:{id,userId:ctx.user.id,status:{in:["DRAFT","CHANGES_REQUESTED","DOCUMENTS_REQUIRED"]}},include:{partnershipType:true,documents:true}});if(!app)return{error:"This application is no longer available for submission."};const required=[app.registeredBusinessName,app.registrationNumber,app.businessAddress,app.representativeName,app.representativeRole,app.representativePhone,app.businessProfile,app.purchasingFrequency];if(required.some(x=>!x)||!app.productCategories.length)return{error:"Complete the company details and purchasing profile before submitting."};const uploaded=new Set(app.documents.map(d=>d.documentType));const missing=app.partnershipType.requiredDocumentTypes.filter(type=>!uploaded.has(type));if(missing.length)return{error:`Upload the required documents: ${missing.map(type=>type.replaceAll("_"," ")).join(", ")}.`};try{await prisma.$transaction([prisma.partnershipApplication.update({where:{id},data:{status:"SUBMITTED",currentStep:3,termsAcceptedAt:new Date(),accuracyDeclaredAt:new Date(),verificationConsentAt:new Date(),submittedAt:new Date()}}),prisma.partnershipStatusHistory.create({data:{applicationId:id,fromStatus:app.status,toStatus:"SUBMITTED",actorId:ctx.user.id}}),prisma.auditLog.create({data:{actorId:ctx.user.id,action:"partnership.application.submit",entityType:"PartnershipApplication",entityId:id,after:{applicationNumber:app.applicationNumber,track:app.partnershipType.track}}})])}catch(error){console.error("Unable to submit partnership application",error);return{error:"We could not submit the application. Your draft is safe; please try again."}}try{await Promise.all([enqueueEmail(emailTemplates.partnershipApplication(ctx.user.email,ctx.user.name??"Customer",app.applicationNumber,"SUBMITTED"),ctx.user.id),sendStaffEmail("PARTNERSHIP_APPLICATION",emailTemplates.partnershipAdminAlert(app.applicationNumber,ctx.user.name??ctx.user.email,app.partnershipType.name))])}catch(error){console.error("Partnership submission notification failed",error)}redirect("/account/partnership?submitted=true")}
 const DECISION_STATUSES = ["DOCUMENTS_REQUIRED", "UNDER_REVIEW", "DUE_DILIGENCE", "CHANGES_REQUESTED", "APPROVED", "CONDITIONALLY_APPROVED", "REJECTED"] as const;
 const REVIEWABLE_STATUSES = ["SUBMITTED", "DOCUMENTS_REQUIRED", "UNDER_REVIEW", "DUE_DILIGENCE", "CHANGES_REQUESTED", "CONDITIONALLY_APPROVED"];
@@ -8,28 +8,39 @@ const CLOSING_DECISIONS = ["APPROVED", "REJECTED"];
 
 export async function reviewPartnershipApplication(formData: FormData) {
   const base = await requirePermission("partnership.application.review");
-  const data = z
+  function back(status: string, message?: string): never {
+    redirect(`/admin/partnerships/applications/${encodeURIComponent(String(formData.get("id") ?? ""))}?status=${status}${message ? `&message=${encodeURIComponent(message)}` : ""}`);
+  }
+  const parsedDecision = z
     .object({
       id: z.string().uuid(),
-      status: z.enum(DECISION_STATUSES),
-      reason: z.string().trim().min(3).max(3000),
+      status: z.enum(DECISION_STATUSES, { message: "Choose a decision." }),
+      reason: z.string().trim().max(3000).optional(),
       accountManagerId: z.string().uuid().optional().or(z.literal("")),
+      packageTier: z.enum(["SMALL", "MEDIUM", "BIG"]).optional(),
     })
-    .parse(Object.fromEntries(formData));
+    .safeParse(Object.fromEntries(formData));
+  if (!parsedDecision.success) back("error", parsedDecision.error.issues[0]?.message ?? "Check the decision details.");
+  const decision = parsedDecision.data;
+  const approvingDecision = ["APPROVED", "CONDITIONALLY_APPROVED"].includes(decision.status);
+  // Approval after a call needs no essay; other decisions tell the applicant what to do.
+  if (!approvingDecision && (!decision.reason || decision.reason.length < 3)) back("error", "Tell the applicant what they need to do (at least 3 characters).");
+  if (decision.status === "APPROVED" && !decision.packageTier) back("error", "Choose whether this is a small, medium or big business.");
+  const data = { ...decision, reason: decision.reason || "Approved after a call with the partner." };
   if (["APPROVED", "CONDITIONALLY_APPROVED"].includes(data.status)) await requirePermission("partnership.application.approve");
   if (data.status === "REJECTED") await requirePermission("partnership.application.reject");
   const app = await prisma.partnershipApplication.findUniqueOrThrow({
     where: { id: data.id },
     include: { applicant: true, partnershipType: true, partnership: true },
   });
-  if (!REVIEWABLE_STATUSES.includes(app.status)) throw new Error("This application cannot receive that decision.");
+  if (!REVIEWABLE_STATUSES.includes(app.status)) back("error", "This application cannot receive that decision.");
   const approving = ["APPROVED", "CONDITIONALLY_APPROVED"].includes(data.status);
   if (approving && !app.partnership) {
     const existing = await prisma.partnership.findFirst({
       where: { userId: app.userId, status: { in: ["APPROVED", "CONDITIONALLY_APPROVED", "SUSPENDED"] } },
       select: { partnerNumber: true },
     });
-    if (existing) throw new Error(`This applicant already has partnership ${existing.partnerNumber}. Manage that partnership instead of approving a second one.`);
+    if (existing) back("error", `This applicant already has partnership ${existing.partnerNumber}. Manage that partnership instead of approving a second one.`);
   }
   await prisma.$transaction(async (tx) => {
     await tx.partnershipApplication.update({
@@ -51,7 +62,7 @@ export async function reviewPartnershipApplication(formData: FormData) {
       const partnership = app.partnership
         ? await tx.partnership.update({
             where: { id: app.partnership.id },
-            data: { status: data.status, accountManagerId: data.accountManagerId || null, reviewDate: due, renewalDate: due },
+            data: { status: data.status, accountManagerId: data.accountManagerId || null, reviewDate: due, renewalDate: due, ...(data.packageTier ? { packageTier: data.packageTier } : {}) },
           })
         : await tx.partnership.create({
             data: {
@@ -64,6 +75,7 @@ export async function reviewPartnershipApplication(formData: FormData) {
               approvedAt: new Date(),
               reviewDate: due,
               renewalDate: due,
+              packageTier: data.packageTier ?? null,
             },
           });
       await tx.partnershipStatusHistory.create({
@@ -96,8 +108,19 @@ export async function reviewPartnershipApplication(formData: FormData) {
   } catch (error) {
     console.error("Partnership decision saved; applicant notification failed.", error);
   }
+  // Approving sends the standard agreement straight away, so the partner can sign on screen.
+  let agreementSent = false;
+  if (approving) {
+    try {
+      const partnership = await prisma.partnership.findUnique({ where: { sourceApplicationId: app.id }, select: { id: true } });
+      if (partnership) agreementSent = await issuePartnerAgreement({ partnershipId: partnership.id, actorId: base.user.id });
+    } catch (error) {
+      console.error("Partner approved; agreement could not be issued automatically.", error);
+    }
+  }
   revalidatePath(`/admin/partnerships/applications/${app.id}`);
   revalidatePath("/admin/partnerships");
+  back(approving ? (agreementSent ? "approved" : "approved-no-agreement") : "decided");
 }
 
 export async function changePartnershipStatus(formData: FormData) {

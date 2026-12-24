@@ -1335,6 +1335,7 @@ model Product {
   transportAllocations  TransportCostAllocation[]
   returnReplacements    ReturnReplacement[]
   comboItems            ComboCampaignItem[]
+  partnerPackageItems PartnerPackageItem[]
 
   @@index([status, publishedAt])
   @@index([categoryId, status, createdAt])
@@ -2344,6 +2345,7 @@ model Quotation {
   paymentSubmissions     PaymentSubmission[]
   deliveryNotes          DeliveryNote[]
   partnerCommissions     PartnerCommission[]
+  partnerPackageOrder PartnerPackageOrder?
 
   @@unique([quotationRequestId, version])
   @@index([status, createdAt])
@@ -3466,6 +3468,8 @@ model Partnership {
   partnerQuoteCases     PartnerQuoteCase[]
   partnerCommissions    PartnerCommission[]
   partnerPayoutBatches  PartnerPayoutBatch[]
+  packageTier           PartnerPackageTier?
+  packageOrders         PartnerPackageOrder[]
 
   @@index([userId, status])
   @@index([status, renewalDate])
@@ -3528,6 +3532,7 @@ model PartnershipAgreementSignature {
   agreement     PartnershipAgreement        @relation(fields: [agreementId], references: [id], onDelete: Cascade)
   version       PartnershipAgreementVersion @relation(fields: [versionId], references: [id], onDelete: Restrict)
   signer        User                        @relation("PartnershipAgreementSigner", fields: [signerId], references: [id], onDelete: Restrict)
+  signatureImage String?                     @db.Text
 
   @@unique([versionId, signerRole])
   @@index([agreementId, signedAt])
@@ -5181,4 +5186,66 @@ model PartnerPayoutItem {
   @@unique([batchId, commissionId])
   @@index([batchId, status])
   @@index([commissionId, status])
+}
+
+enum PartnerPackageTier {
+  SMALL
+  MEDIUM
+  BIG
+}
+
+enum PartnerPackageStatus {
+  ACTIVE
+  DRAFT
+  ARCHIVED
+}
+
+/// A ready-made bundle a partner buys from Innozanzi and resells at a fixed price.
+model PartnerPackage {
+  id                   String               @id @default(uuid()) @db.Uuid
+  name                 String
+  description          String?              @db.Text
+  tier                 PartnerPackageTier
+  status               PartnerPackageStatus @default(ACTIVE)
+  /// Extra Innozanzi margin on top of the protected minimum price (usually 0).
+  extraMarginPercent   Decimal              @default(0) @db.Decimal(5, 2)
+  /// Partner's profit on top of what they pay Innozanzi.
+  partnerMarginPercent Decimal              @db.Decimal(5, 2)
+  /// Optional fixed selling price; otherwise calculated.
+  sellingPriceOverride Decimal?             @db.Decimal(12, 2)
+  sortOrder            Int                  @default(0)
+  createdAt            DateTime             @default(now())
+  updatedAt            DateTime             @updatedAt
+  items                PartnerPackageItem[]
+  orders               PartnerPackageOrder[]
+
+  @@index([tier, status, sortOrder])
+}
+
+model PartnerPackageItem {
+  id        String         @id @default(uuid()) @db.Uuid
+  packageId String         @db.Uuid
+  productId String         @db.Uuid
+  quantity  Int
+  package   PartnerPackage @relation(fields: [packageId], references: [id], onDelete: Cascade)
+  product   Product        @relation(fields: [productId], references: [id], onDelete: Restrict)
+
+  @@unique([packageId, productId])
+}
+
+model PartnerPackageOrder {
+  id            String         @id @default(uuid()) @db.Uuid
+  packageId     String         @db.Uuid
+  partnershipId String         @db.Uuid
+  quotationId   String         @unique @db.Uuid
+  quantity      Int
+  partnerTotal  Decimal        @db.Decimal(12, 2)
+  sellingTotal  Decimal        @db.Decimal(12, 2)
+  createdAt     DateTime       @default(now())
+  package       PartnerPackage @relation(fields: [packageId], references: [id], onDelete: Restrict)
+  partnership   Partnership    @relation(fields: [partnershipId], references: [id], onDelete: Restrict)
+  quotation     Quotation      @relation(fields: [quotationId], references: [id], onDelete: Restrict)
+
+  @@index([partnershipId, createdAt])
+  @@index([packageId])
 }

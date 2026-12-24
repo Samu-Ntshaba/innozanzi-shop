@@ -1,14 +1,13 @@
 import Link from "next/link";
 import { AdminPage, EmptyState, Panel, StatusBadge, buttonClass, tableClass } from "@/components/admin/admin-ui";
 import { requirePermission } from "@/domain/auth/session";
-import { partnerSalesSettings } from "@/domain/partner-sales/settings";
 import { buildPartnerSetup } from "@/domain/partnerships/setup-steps";
 import { prisma } from "@/lib/prisma";
 
 const FILTERS = {
   all: "All partners",
   action: "Need setup",
-  selling: "Selling",
+  selling: "Ready to order",
 } as const;
 type Filter = keyof typeof FILTERS;
 
@@ -16,33 +15,22 @@ export default async function Partners({ searchParams }: { searchParams: Promise
   await requirePermission("partnership.view");
   const requested = (await searchParams).filter;
   const filter: Filter = requested && requested in FILTERS ? (requested as Filter) : "all";
-  const [rows, settings] = await Promise.all([
+  const [rows, packageCounts] = await Promise.all([
     prisma.partnership.findMany({
       include: {
         owner: { select: { name: true, email: true } },
         partnershipType: { select: { name: true } },
         sourceApplication: { select: { tradingName: true, registeredBusinessName: true } },
         agreement: { select: { status: true, expiresAt: true } },
-        salesProfile: {
-          select: {
-            status: true,
-            publicSlug: true,
-            displayName: true,
-            publicCatalogueEnabled: true,
-            logoDocumentId: true,
-            contactName: true,
-            contactEmail: true,
-            contactPhone: true,
-            _count: { select: { catalogueAssignments: { where: { status: "ACTIVE" } } } },
-          },
-        },
+        salesProfile: { select: { status: true, publicSlug: true, publicCatalogueEnabled: true } },
         _count: { select: { requests: { where: { status: { in: ["SUBMITTED", "RECEIVED", "ASSIGNED", "SOURCING", "AWAITING_SUPPLIER", "RESPONSE_READY", "CHANGES_REQUESTED"] } } } } },
       },
       orderBy: { approvedAt: "desc" },
       take: 500,
     }),
-    partnerSalesSettings(),
+    prisma.partnerPackage.groupBy({ by: ["tier"], where: { status: "ACTIVE" }, _count: { _all: true } }),
   ]);
+  const packagesByTier = new Map(packageCounts.map((row) => [row.tier, row._count._all]));
   const partners = rows.map((row) => ({
     row,
     setup: buildPartnerSetup({
@@ -50,10 +38,10 @@ export default async function Partners({ searchParams }: { searchParams: Promise
       status: row.status,
       suspendedAt: row.suspendedAt,
       terminatedAt: row.terminatedAt,
+      packageTier: row.packageTier,
       agreement: row.agreement,
       salesProfile: row.salesProfile,
-      activeProducts: row.salesProfile?._count.catalogueAssignments ?? 0,
-      channelEnabled: settings.enabled,
+      packagesForTier: row.packageTier ? (packagesByTier.get(row.packageTier) ?? 0) : 0,
     }),
   }));
   const ended = (status: string) => status === "TERMINATED";
@@ -124,9 +112,11 @@ export default async function Partners({ searchParams }: { searchParams: Promise
                           {setup.next.waitingOn === "PARTNER" ? "Waiting: " : ""}
                           {setup.next.label} →
                         </Link>
+                      ) : !setup.storefrontPath ? (
+                        <span className="text-sm font-semibold text-emerald-700">Ready to order packages</span>
                       ) : setup.storefrontPath ? (
                         <a className="text-sm font-semibold text-emerald-700" href={setup.storefrontPath} rel="noreferrer" target="_blank">
-                          Selling · view storefront ↗
+                          Ready · view storefront ↗
                         </a>
                       ) : null}
                     </td>
