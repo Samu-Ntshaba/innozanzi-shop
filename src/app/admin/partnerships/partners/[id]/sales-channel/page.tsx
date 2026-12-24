@@ -12,6 +12,8 @@ import {
 import { requirePermission } from "@/domain/auth/session";
 import { PARTNER_THEME_PRESETS } from "@/domain/partner-sales/profile-service";
 import { partnerSalesSettings } from "@/domain/partner-sales/settings";
+import { PartnerSetupChecklist } from "@/components/admin/partner-setup-checklist";
+import { partnerSetup } from "@/domain/partnerships/setup";
 import { partnerTierForPartnership } from "@/domain/partner-sales/tier-service";
 import { prisma } from "@/lib/prisma";
 import { createSupabaseAdmin } from "@/lib/supabase";
@@ -24,9 +26,11 @@ const themeStyles = {
 } as const;
 
 const successMessages: Record<string, string> = {
-  saved: "Profile saved successfully.",
-  "submit-review": "Profile submitted for Admin review.",
-  approve: "Profile approved and activated.",
+  saved: "Storefront details saved.",
+  "submit-review": "Sent for approval. A different admin now approves it.",
+  approve: "Approved. The storefront is active.",
+  "catalogue-on": "The storefront is now public.",
+  "catalogue-off": "The public storefront is hidden. Showcases still work.",
   "changes-required": "Profile returned with required changes.",
   suspend: "Sales channel suspended.",
   reactivate: "Sales channel reactivated.",
@@ -72,6 +76,8 @@ export default async function PartnerSalesChannelPage({
     },
   });
   if (!partnership) notFound();
+  // The checklist is guidance only; never let it block profile management.
+  const setup = await partnerSetup(partnership.id).catch(() => null);
   // Tier guidance is advisory; never let reporting data block profile management.
   const tier = await partnerTierForPartnership(partnership.id).catch(() => null);
 
@@ -144,6 +150,8 @@ export default async function PartnerSalesChannelPage({
           {message}
         </div>
       ) : null}
+
+      {setup ? <PartnerSetupChecklist compact setup={setup} /> : null}
 
       <div className="grid gap-4 xl:grid-cols-[1.35fr_.65fr]">
         <div className="space-y-4">
@@ -385,60 +393,58 @@ export default async function PartnerSalesChannelPage({
           </Panel>
 
           <Panel
-            title="Review and activation"
-            description="Every lifecycle action is permission-checked, audited and returned to this canonical page."
+            title="Go live"
+            description="Save the details, send them for approval, then a second admin approves. Approval puts the storefront live."
           >
             <div className="space-y-3">
+              {!profile || profile.status === "INVITED" ? (
+                <p className="text-sm text-slate-600">Fill in and save the storefront details first.</p>
+              ) : null}
               {profile && ["PROFILE_INCOMPLETE", "CHANGES_REQUIRED"].includes(profile.status) ? (
-                <LifecycleForm
-                  action={route}
-                  label="Submit for review"
-                  operation="submit-review"
-                />
+                <LifecycleForm action={route} label="Send for approval" operation="submit-review" />
               ) : null}
               {profile?.status === "ADMIN_REVIEW" ? (
                 <>
-                  <LifecycleForm
-                    action={route}
-                    label="Approve & activate"
-                    operation="approve"
-                  />
-                  <LifecycleForm
-                    action={route}
-                    label="Request changes"
-                    operation="changes-required"
-                    reason
-                    secondary
-                  />
+                  <p className="text-xs text-slate-500">
+                    For safety, the admin who last saved the details cannot approve them. Ask a colleague to approve.
+                  </p>
+                  <LifecycleForm action={route} label="Approve and go live" operation="approve" showcaseOption />
+                  <LifecycleForm action={route} label="Send back for changes" operation="changes-required" reason secondary />
                 </>
               ) : null}
-              {profile && ["ADMIN_REVIEW", "ACTIVE"].includes(profile.status) ? (
-                <LifecycleForm
-                  action={route}
-                  danger
-                  label="Suspend channel"
-                  operation="suspend"
-                  reason
-                />
+              {profile?.status === "ACTIVE" ? (
+                <div className="rounded border border-slate-200 p-3 text-sm">
+                  <p className="font-semibold">
+                    Public storefront: {profile.publicCatalogueEnabled ? "on" : "off"}
+                  </p>
+                  {profile.publicCatalogueEnabled ? (
+                    <a className="mt-1 block text-sky-700 underline" href={`/p/${profile.publicSlug}`} rel="noreferrer" target="_blank">
+                      /p/{profile.publicSlug} ↗
+                    </a>
+                  ) : (
+                    <p className="mt-1 text-slate-600">Clients can only see the partner&apos;s private showcases.</p>
+                  )}
+                  <div className="mt-3">
+                    <LifecycleForm
+                      action={route}
+                      label={profile.publicCatalogueEnabled ? "Hide public storefront" : "Make storefront public"}
+                      operation={profile.publicCatalogueEnabled ? "catalogue-off" : "catalogue-on"}
+                      secondary={profile.publicCatalogueEnabled}
+                    />
+                  </div>
+                </div>
               ) : null}
               {profile?.status === "SUSPENDED" ? (
-                <LifecycleForm
-                  action={route}
-                  label="Reactivate channel"
-                  operation="reactivate"
-                />
+                <LifecycleForm action={route} label="Reactivate storefront" operation="reactivate" />
               ) : null}
-              {profile && profile.status !== "CLOSED" ? (
-                <LifecycleForm
-                  action={route}
-                  danger
-                  label="Close channel"
-                  operation="close"
-                  reason
-                />
-              ) : null}
-              {!profile ? (
-                <p className="text-sm text-slate-600">Save the controlled profile before review can begin.</p>
+              {profile && ["ADMIN_REVIEW", "ACTIVE"].includes(profile.status) ? (
+                <details className="border border-slate-200 p-3">
+                  <summary className="cursor-pointer text-sm font-semibold text-rose-800">Suspend or close</summary>
+                  <div className="mt-3 space-y-3">
+                    <LifecycleForm action={route} danger label="Suspend storefront" operation="suspend" reason />
+                    <LifecycleForm action={route} danger label="Close storefront permanently" operation="close" reason />
+                  </div>
+                </details>
               ) : null}
             </div>
           </Panel>
@@ -455,6 +461,7 @@ function LifecycleForm({
   reason = false,
   danger = false,
   secondary = false,
+  showcaseOption = false,
 }: {
   action: string;
   operation: string;
@@ -462,6 +469,7 @@ function LifecycleForm({
   reason?: boolean;
   danger?: boolean;
   secondary?: boolean;
+  showcaseOption?: boolean;
 }) {
   return (
     <form action={action} encType="multipart/form-data" method="post">
@@ -472,9 +480,15 @@ function LifecycleForm({
           maxLength={1000}
           minLength={5}
           name="reason"
-          placeholder="Required reason"
+          placeholder="Reason (required)"
           required
         />
+      ) : null}
+      {showcaseOption ? (
+        <label className="mb-2 flex items-center gap-2 text-xs text-slate-600">
+          <input name="showcaseOnly" type="checkbox" />
+          Showcases only (keep the public storefront hidden)
+        </label>
       ) : null}
       <button
         className={danger ? dangerButtonClass : secondary ? secondaryButtonClass : buttonClass}

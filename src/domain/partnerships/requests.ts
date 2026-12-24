@@ -10,27 +10,30 @@ import { enqueueEmail } from "@/integrations/email/outbox";
 import { emailTemplates } from "@/integrations/email/templates";
 import { offerNumber } from "./service";
 import { quoteExpiry, quotationNumber } from "@/domain/quotations/lifecycle";
+const STANDARD_OFFER_TERMS =
+  "Prices include VAT. Stock is reserved once the resulting quotation is paid. Standard Innozanzi terms and warranty apply.";
+
 export async function updatePartnerRequest(formData: FormData) {
   const ctx = await requirePermission("partnership.request.manage");
-  const { id, status, adminResponse, internalNote, assignedToId } = z
+  const idValue = String(formData.get("id") ?? "");
+  function back(state: string, message?: string): never {
+    redirect(`/admin/partnerships/requests/${encodeURIComponent(idValue)}?status=${state}${message ? `&message=${encodeURIComponent(message)}` : ""}`);
+  }
+  const parsedUpdate = z
     .object({
       id: z.string().uuid(),
-      status: z.enum([
-        "RECEIVED",
-        "ASSIGNED",
-        "SOURCING",
-        "AWAITING_SUPPLIER",
-        "RESPONSE_READY",
-        "CHANGES_REQUESTED",
-        "FULFILLED",
-        "CANCELLED",
-        "CLOSED",
-      ]),
+      status: z.enum(
+        ["RECEIVED", "ASSIGNED", "SOURCING", "AWAITING_SUPPLIER", "RESPONSE_READY", "CHANGES_REQUESTED", "FULFILLED", "CANCELLED", "CLOSED"],
+        { message: "Choose a valid status." },
+      ),
       adminResponse: z.string().trim().max(3000).optional(),
       internalNote: z.string().trim().max(3000).optional(),
       assignedToId: z.string().uuid().optional().or(z.literal("")),
     })
-    .parse(Object.fromEntries(formData));
+    .safeParse(Object.fromEntries(formData));
+  if (!parsedUpdate.success) back("error", parsedUpdate.error.issues[0]?.message ?? "Check the request details.");
+  const { id, status, adminResponse, internalNote, assignedToId } = parsedUpdate.data;
+  if (status === "CANCELLED" && !adminResponse) back("error", "Tell the partner why the request cannot be supplied.");
   const request = await prisma.partnerRequest.findUniqueOrThrow({
     where: { id },
     include: { partnership: { include: { owner: true } } },
@@ -38,11 +41,12 @@ export async function updatePartnerRequest(formData: FormData) {
   await prisma.$transaction([
     prisma.partnerRequest.update({
       where: { id },
+      // Quick actions (e.g. decline) post only some fields; leave the rest unchanged.
       data: {
         status,
-        adminResponse: adminResponse || null,
-        internalNote: internalNote || null,
-        assignedToId: assignedToId || null,
+        ...(formData.has("adminResponse") ? { adminResponse: adminResponse || null } : {}),
+        ...(formData.has("internalNote") ? { internalNote: internalNote || null } : {}),
+        ...(formData.has("assignedToId") ? { assignedToId: assignedToId || null } : {}),
       },
     }),
     prisma.partnerActivity.create({
@@ -74,7 +78,7 @@ export async function updatePartnerRequest(formData: FormData) {
     console.error("Partner request updated; notification failed.", error);
   }
   revalidatePath(`/admin/partnerships/requests/${id}`);
-  redirect(`/admin/partnerships/requests/${id}?status=updated`);
+  redirect(`/admin/partnerships/requests/${id}?status=${status === "CANCELLED" ? "declined" : "updated"}`);
 }
 export async function createPartnerOffer(formData: FormData) {
   const ctx = await requirePermission("partnership.pricing.manage");
@@ -85,16 +89,17 @@ export async function createPartnerOffer(formData: FormData) {
     .object({
       requestId: z.string().uuid(),
       productId: z.string().uuid({ message: "Select the product being offered." }),
-      quantity: z.coerce.number().int().positive(),
-      unitPrice: z.coerce.number().positive(),
-      deliveryTotal: z.coerce.number().nonnegative(),
-      availability: z.string().trim().max(300),
-      leadTime: z.string().trim().max(300),
-      deliveryEstimate: z.string().trim().max(300),
-      commercialTerms: z.string().trim().min(10).max(3000),
-      validUntil: z.coerce.date(),
+      quantity: z.coerce.number({ message: "Enter a quantity." }).int("Quantity must be a whole number.").positive("Quantity must be at least 1."),
+      unitPrice: z.coerce.number({ message: "Enter the unit price." }).positive("Enter a unit price above R0."),
+      deliveryTotal: z.coerce.number().nonnegative("Delivery cannot be negative.").default(0),
+      availability: z.string().trim().max(300).default("In stock"),
+      leadTime: z.string().trim().max(300).default("2–5 working days"),
+      deliveryEstimate: z.string().trim().max(300).default("Within 5 working days of payment"),
+      commercialTerms: z.string().trim().min(10, "Commercial terms must be at least 10 characters.").max(3000).default(STANDARD_OFFER_TERMS),
+      validUntil: z.coerce.date().default(() => new Date(Date.now() + 7 * 86_400_000)),
     })
-    .safeParse(Object.fromEntries(formData));
+    // Blank optional fields fall back to the defaults above.
+    .safeParse(Object.fromEntries([...formData.entries()].filter(([, value]) => typeof value !== "string" || value.trim() !== "")));
   if (!parsedOffer.success) return back("error", parsedOffer.error.issues[0]?.message ?? "Check the offer details.");
   const data = parsedOffer.data;
   // An offer is valid until the end of the chosen day, and must be in the future.

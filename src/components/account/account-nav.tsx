@@ -29,7 +29,8 @@ export function AccountNav({ showAdmin, partnerState = "NONE", showPartnerSales 
   const pathname = usePathname();
   const matches = (href: string) => pathname === href || (href !== "/account" && pathname.startsWith(href + "/"));
   const partnerLink = partnerState === "PARTNER" ? ["Partner workspace", "/account/partner", "◆"] : partnerState === "APPLICANT" ? ["Partnership application", "/account/partnership", "◇"] : ["Become a partner", "/account/partnership", "◇"];
-  const visibleLinks = [...links, partnerLink, ...(partnerState === "PARTNER" && showPartnerSales ? partnerSalesLinks : [])] as readonly (readonly [string, string, string])[];
+  const packageLinks = partnerState === "PARTNER" ? [["My packages", "/account/partner/packages", "PK"]] : [];
+  const visibleLinks = [...links, partnerLink, ...packageLinks, ...(partnerState === "PARTNER" && showPartnerSales ? partnerSalesLinks : [])] as readonly (readonly [string, string, string])[];
   // Highlight only the most specific match, so /account/partner/sales does not
   // also light up the Partner workspace entry.
   const activeHref = visibleLinks.map(([, href]) => href).filter(matches).sort((a, b) => b.length - a.length)[0];

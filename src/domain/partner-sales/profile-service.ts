@@ -122,6 +122,8 @@ const transitionSchema = z
       "CLOSED",
     ]),
     reason: optionalPlainText(1000),
+    /** Approving goes live publicly unless staff choose showcase-only. */
+    publicCatalogueEnabled: z.boolean().optional(),
   })
   .strict()
   .superRefine((value, context) => {
@@ -391,8 +393,10 @@ export async function savePartnerSalesProfile(
           where: { id: existing.id, status: existing.status },
           data: {
             ...values,
+            // Saving details moves an invited or returned profile back into
+            // the editable state that can be sent for approval.
             status:
-              existing.status === "CHANGES_REQUIRED"
+              existing.status === "CHANGES_REQUIRED" || existing.status === "INVITED"
                 ? "PROFILE_INCOMPLETE"
                 : existing.status,
           },
@@ -524,6 +528,7 @@ export async function transitionPartnerSalesProfile(
       data.status === "ACTIVE"
         ? {
             status: data.status,
+            publicCatalogueEnabled: data.publicCatalogueEnabled ?? true,
             approvedAt: now,
             approvedById: actor.user.id,
             suspendedAt: null,
@@ -573,4 +578,39 @@ export async function transitionPartnerSalesProfile(
     });
     return saved;
   }, { isolationLevel: "Serializable" });
+}
+
+/**
+ * Turn the public storefront on or off for an active profile. Before this,
+ * review reset the flag to off and the profile form is locked once active,
+ * so an approved storefront could never be made public.
+ */
+export async function setPartnerPublicCatalogue(
+  input: { partnershipId: string; enabled: boolean },
+  actor: PartnerSalesProfileActor,
+) {
+  assertProfilePermission(actor);
+  const partnershipId = z.string().uuid().parse(input.partnershipId);
+  return prisma.$transaction(async (tx) => {
+    const profile = await tx.partnerSalesProfile.findUnique({ where: { partnershipId } });
+    if (!profile) throw new PartnerSalesProfileError("Save the storefront profile first.");
+    if (profile.status !== "ACTIVE") {
+      throw new PartnerSalesProfileError("Approve the storefront before making it public.");
+    }
+    const saved = await tx.partnerSalesProfile.update({
+      where: { id: profile.id },
+      data: { publicCatalogueEnabled: input.enabled },
+    });
+    await tx.auditLog.create({
+      data: {
+        actorId: actor.user.id,
+        action: input.enabled ? "partner-sales.profile.catalogue-on" : "partner-sales.profile.catalogue-off",
+        entityType: "PartnerSalesProfile",
+        entityId: profile.id,
+        before: profileSnapshot(profile),
+        after: profileSnapshot(saved),
+      },
+    });
+    return saved;
+  });
 }
